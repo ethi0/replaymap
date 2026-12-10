@@ -149,6 +149,7 @@ drop the static `note`: after a failover a note would be wrong.
 | Flag / variable | Default | |
 |---|---|---|
 | `-config` / `REPLAYMAP_CONFIG` | `replaymap.yml` | topology |
+| `-version` | — | print the version and exit |
 | `-check` | — | validate the config and exit |
 | `-listen` / `REPLAYMAP_LISTEN` | `:9120` | HTTP address |
 | `-data` / `REPLAYMAP_DATA` | `data` | history directory |

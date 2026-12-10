@@ -4,6 +4,8 @@ replaymap draws the services and stores of a system as a graph and shows, frame 
 called whom, what failed, how long the calls took and how many replicas of every node are alive. History is kept
 for seven days and can be replayed.
 
+![The map in demo mode: services, stores, calls per frame, the activity strip and the scrubber](docs/screenshot.png)
+
 One static Go binary with the UI embedded, one YAML file with the topology, history in plain files on disk. No
 database, no dependency on Prometheus or Grafana: replaymap reads `/metrics` endpoints itself.
 

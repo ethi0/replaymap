@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"syscall"
@@ -23,6 +24,19 @@ import (
 
 //go:embed web
 var webFS embed.FS
+
+// version is set at build time (-ldflags "-X main.version=..."); go install fills it from the module version.
+var version = "dev"
+
+func buildVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return version
+}
 
 func env(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -50,7 +64,12 @@ func main() {
 		demo      = flag.Bool("demo", env("REPLAYMAP_DEMO", "") != "", "made-up traffic instead of probes")
 	)
 	check := flag.Bool("check", false, "validate the config and exit")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("replaymap", buildVersion())
+		return
+	}
 
 	cfg, err := LoadConfig(*cfgPath)
 	if err != nil {
@@ -88,7 +107,7 @@ func main() {
 		defer cancel()
 		srv.Shutdown(shut)
 	}()
-	log.Printf("replaymap listening on %s: %d nodes, frame %s, history %s in %s", *listen, len(cfg.Nodes), time.Duration(cfg.Tick), *retention, *dataDir)
+	log.Printf("replaymap %s listening on %s: %d nodes, frame %s, history %s in %s", buildVersion(), *listen, len(cfg.Nodes), time.Duration(cfg.Tick), *retention, *dataDir)
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
