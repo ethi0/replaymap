@@ -23,6 +23,13 @@ Made-up traffic, no services needed:
 go run . -config replaymap.example.yml -demo      # http://localhost:9120
 ```
 
+The same from the published image:
+
+```bash
+docker run --rm -p 9120:9120 -v "$PWD/replaymap.example.yml:/replaymap.yml:ro" \
+  ethi0/replaymap -config /replaymap.yml -demo
+```
+
 A map built from traces (replaymap + OpenTelemetry Collector + a trace generator):
 
 ```bash

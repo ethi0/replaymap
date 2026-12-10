@@ -11,10 +11,11 @@ kubectl -n monitoring apply -f examples/kubernetes/replaymap.yaml
 kubectl -n monitoring port-forward svc/replaymap 9120:9120      # http://localhost:9120
 ```
 
-Build and push the image to a registry the cluster can pull from, and set it in the StatefulSet:
+The manifests use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To run your own build, push it
+to a registry the cluster can pull from and set it in the StatefulSet:
 
 ```bash
-docker build -t registry.example.com/tools/replaymap:1 . && docker push registry.example.com/tools/replaymap:1
+docker build -t registry.example.com/tools/replaymap:0.1.0 . && docker push registry.example.com/tools/replaymap:0.1.0
 ```
 
 ## What to prepare in the cluster

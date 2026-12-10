@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
@@ -59,8 +60,8 @@ func main() {
 		fmt.Printf("%s: ok, %d nodes, %d rules\n", *cfgPath, len(cfg.Nodes), len(cfg.Calls))
 		return
 	}
-	if *demo && *dataDir == "data" {
-		*dataDir = "data-demo" // keep made-up frames out of the real history
+	if *demo {
+		*dataDir = filepath.Join(*dataDir, "demo") // keep made-up frames out of the real history
 	}
 	store, err := OpenStore(*dataDir, *retention, *forget)
 	if err != nil {
