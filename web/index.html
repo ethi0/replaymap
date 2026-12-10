@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>replaymap</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1 id="title">replaymap</h1>
+    <span class="mode" id="mode">…</span>
+    <span class="spacer"></span>
+    <label><span data-t="window">window</span>
+      <select id="win">
+        <option value="0" selected data-t="live">live</option>
+        <option value="900" data-t="m15">15 min</option>
+        <option value="3600" data-t="h1">1 h</option>
+        <option value="21600" data-t="h6">6 h</option>
+        <option value="86400" data-t="h24">24 h</option>
+        <option value="604800" data-t="d7">7 days</option>
+      </select>
+    </label>
+    <label><span data-t="until">until</span> <input type="datetime-local" id="until" disabled></label>
+    <a id="grafana" hidden target="_blank" rel="noopener">Grafana ↗</a>
+  </header>
+
+  <div class="main">
+    <div class="stage">
+      <div class="groups" id="groups" hidden></div>
+      <div class="groups tags" id="tags" hidden></div>
+      <div class="scroll" id="scroll"><svg id="map" role="img" data-t-aria="graphAria" aria-label="Graph of services and stores"></svg></div>
+      <div class="legend">
+        <span><i class="ok"></i><span data-t="lgOk">service call</span></span>
+        <span><i class="store"></i><span data-t="lgStore">store access</span></span>
+        <span><i class="fail"></i><span data-t="lgFail">failure (stays until a successful call)</span></span>
+        <span><i class="slow"></i><span data-t="lgSlow">slower than the threshold</span></span>
+        <span><i></i><span data-t="lgIdle">not called for a while</span></span>
+        <span><i class="declared"></i><span data-t="lgDeclared">declared, not seen yet</span></span>
+        <span><i class="thick"></i><span data-t="lgThick">thickness and number = calls per frame</span></span>
+      </div>
+      <div class="transport">
+        <canvas id="strip" height="34" aria-hidden="true"></canvas>
+        <input id="scrub" type="range" min="0" max="0" value="0" step="1" data-t-aria="frameAria" aria-label="Frame">
+        <div class="row">
+          <button id="back" data-t="frameBack">◀ frame</button>
+          <button id="play">Pause</button>
+          <button id="fwd" data-t="frameFwd">frame ▶</button>
+          <select id="speed" data-t-aria="speedAria" aria-label="Speed">
+            <option value="1" selected>1×</option><option value="2">2×</option><option value="5">5×</option><option value="20">20×</option>
+          </select>
+          <span class="count" id="count"></span>
+          <span class="spacer"></span>
+          <button id="zoom" hidden data-t="zoom">Detail ±5 min</button>
+          <button id="golive" hidden data-t="goLive">Live</button>
+        </div>
+      </div>
+    </div>
+
+    <aside class="side">
+      <section id="detail" hidden>
+        <h2><span data-t="node">Node</span> <button id="unsel" class="link" data-t="unselect">clear selection</button></h2>
+        <div id="detailBody"></div>
+      </section>
+      <section>
+        <h2 data-t="nodes">Nodes</h2>
+        <div class="tally" id="tally"></div>
+        <ul id="roster"></ul>
+      </section>
+      <section>
+        <h2 data-t="events">Events</h2>
+        <ul id="log"></ul>
+      </section>
+    </aside>
+  </div>
+</div>
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

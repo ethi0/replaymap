@@ -1,0 +1,8 @@
+data
+data-demo
+*.md
+*_test.go
+docs
+examples
+.git
+.github

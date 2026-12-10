@@ -1,0 +1,17 @@
+# replaymap fed by traces only: just the collector is scraped.
+# Node ids must match service.name of the services and the peer names of what they call.
+title: otel example
+slow: 100ms
+
+nodes:
+  - { id: web, kind: external, tier: 0, needs: [api] }
+  - { id: api, kind: external, tier: 1, needs: [redis, postgres] }
+  - { id: redis, kind: external, tier: 2, slow: 10ms }
+  - { id: postgres, kind: external, tier: 2 }
+  - { id: otelcol, title: otel collector, kind: service, tier: 3, probe: { http: ["otel-collector:8889/metrics"] } }
+
+calls:
+  # The total counter includes failed calls; the second rule counts them separately.
+  - { metric: traces_service_graph_request_total, as: total, on: [otelcol], from: $label.client, to: $label.server }
+  - { metric: traces_service_graph_request_failed_total, as: fail, on: [otelcol], from: $label.client, to: $label.server }
+  - { latency: traces_service_graph_request_client_seconds, on: [otelcol], from: $label.client, to: $label.server }

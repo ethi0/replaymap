@@ -1,0 +1,641 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestShippedConfigLoads(t *testing.T) {
+	cfg, err := LoadConfig("replaymap.example.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.byID["pgbouncer"].Relay != "db" || cfg.byID["web"].Replicas != 2 {
+		t.Fatalf("topology read wrong: %+v", cfg.byID["pgbouncer"])
+	}
+	if cfg.slowUS(cfg.byID["redis"]) != 20_000 || cfg.slowUS(cfg.byID["db"]) != 500_000 {
+		t.Fatalf("slow thresholds: redis %d, db %d", cfg.slowUS(cfg.byID["redis"]), cfg.slowUS(cfg.byID["db"]))
+	}
+	if !cfg.metrics()["traces_service_graph_request_client_seconds_bucket"] {
+		t.Fatalf("latency histogram is not scraped: %v", cfg.metrics())
+	}
+}
+
+func TestConfigRejectsMistakes(t *testing.T) {
+	for name, y := range map[string]string{
+		"typo in a key":     "nodes:\n  - { id: a, kind: external, teir: 1 }",
+		"unknown relay":     "nodes:\n  - { id: a, kind: store, probe: { tcp: ['a:1'] }, relay: b }",
+		"relay loop":        "nodes:\n  - { id: a, kind: store, probe: { tcp: ['a:1'] }, relay: b }\n  - { id: b, kind: store, probe: { tcp: ['b:1'] }, relay: a }",
+		"no probe":          "nodes:\n  - { id: a, kind: service }",
+		"rule to nowhere":   "nodes:\n  - { id: a, kind: external }\ncalls:\n  - { metric: m, to: nope }",
+		"tick too small":    "tick: 10ms",
+		"empty rule":        "nodes:\n  - { id: a, kind: external }\ncalls:\n  - { from: a }",
+		"as without metric": "nodes:\n  - { id: a, kind: external }\n  - { id: b, kind: external }\ncalls:\n  - { latency: h, from: a, to: b, as: total }",
+		"unknown language":  "lang: de",
+	} {
+		if _, err := ParseConfig([]byte(y)); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+func TestParseSamples(t *testing.T) {
+	body := `# HELP x y
+app_http_requests_total{role="public",route="/a/{id}",method="GET",status="200"} 41
+app_http_requests_total{role="public",route="/q\"uo\\te",method="GET",status="500"} 2 1700000000000
+app_other_total 7
+app_redis_errors_total 3
+`
+	got := parseSamples([]byte(body), map[string]bool{"app_http_requests_total": true, "app_redis_errors_total": true})
+	if len(got) != 3 {
+		t.Fatalf("%d lines, want 3: %+v", len(got), got)
+	}
+	if got[0].labels["route"] != "/a/{id}" || got[0].value != 41 {
+		t.Errorf("first line: %+v", got[0])
+	}
+	if got[1].labels["route"] != `/q"uo\te` || got[1].value != 2 {
+		t.Errorf("escaping: %+v", got[1])
+	}
+	if got[2].key != "app_redis_errors_total" || got[2].value != 3 {
+		t.Errorf("no labels: %+v", got[2])
+	}
+}
+
+// Full scenario: states, first call, failure, node outage, counter restart.
+func TestCollectorScenario(t *testing.T) {
+	var body atomic.Value
+	body.Store("")
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body.Load()) }))
+	defer app.Close()
+	appAddr := strings.TrimPrefix(app.URL, "http://")
+	dbSrv := httptest.NewServer(http.NotFoundHandler()) // any open TCP port
+	dbAddr := strings.TrimPrefix(dbSrv.URL, "http://")
+
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+tick: 1s
+nodes:
+  - { id: clients, kind: external }
+  - { id: app, kind: service, probe: { http: ["%s/metrics"] } }
+  - { id: pgbouncer, kind: store, probe: { tcp: ["%s"] }, relay: db }
+  - { id: db, kind: store, probe: { tcp: ["%s"] } }
+  - { id: spare, kind: store, optional: true, probe: { tcp: ["127.0.0.1:1"] } }
+calls:
+  - { metric: http_total, from: clients, fail: { status: "5.." }, skip: { route: /healthz } }
+  - { metric: dep_total, to: $label.dep, alias: { postgres: pgbouncer }, fail: { result: error } }
+`, appAddr, dbAddr, dbAddr)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(cfg)
+	now := time.Unix(1_800_000_000, 0)
+	step := func(metrics string) (map[string]NodeState, map[string]Edge) {
+		body.Store(metrics)
+		now = now.Add(time.Second)
+		nodes, edges := c.Tick(context.Background(), now)
+		m := map[string]Edge{}
+		for _, e := range edges {
+			m[e.From+">"+e.To] = e
+		}
+		return nodes, m
+	}
+
+	// Frame 1: states only; the counter's 100 is the past, not calls.
+	nodes, edges := step(`http_total{route="/",status="200"} 100`)
+	if len(edges) != 0 {
+		t.Fatalf("the first scrape must not produce calls: %+v", edges)
+	}
+	if nodes["app"] != (NodeState{Up: 1, Want: 1}) || nodes["db"].Up != 1 {
+		t.Fatalf("states: %+v", nodes)
+	}
+	if !nodes["spare"].Unknown || nodes["spare"].Up != 0 {
+		t.Fatalf("an optional node that never answered must be \"no data\": %+v", nodes["spare"])
+	}
+	if _, ok := nodes["clients"]; ok {
+		t.Fatal("an external node has no state")
+	}
+
+	// Frame 2: three requests; healthz is skipped, a new series counts from zero, relay draws db.
+	_, edges = step(`http_total{route="/",status="200"} 103
+http_total{route="/healthz",status="200"} 9
+dep_total{dep="postgres",result="ok"} 2`)
+	if e := edges["clients>app"]; e.OK != 3 || e.Fail != 0 {
+		t.Fatalf("clients>app: %+v", e)
+	}
+	if e := edges["app>pgbouncer"]; e.OK != 2 {
+		t.Fatalf("app>pgbouncer: %+v", edges)
+	}
+	if e := edges["pgbouncer>db"]; e.OK != 2 {
+		t.Fatalf("relay pgbouncer>db: %+v", edges)
+	}
+
+	// Frame 3: silence.
+	if _, edges = step(`http_total{route="/",status="200"} 103
+http_total{route="/healthz",status="200"} 10
+dep_total{dep="postgres",result="ok"} 2`); len(edges) != 0 {
+		t.Fatalf("silence: %+v", edges)
+	}
+
+	// Frame 4: a 5xx and a dependency error; an unknown dependency is ignored.
+	_, edges = step(`http_total{route="/",status="200"} 103
+http_total{route="/",status="502"} 1
+dep_total{dep="postgres",result="ok"} 2
+dep_total{dep="postgres",result="error"} 4
+dep_total{dep="mystery",result="ok"} 5`)
+	if e := edges["clients>app"]; e.OK != 0 || e.Fail != 1 {
+		t.Fatalf("5xx: %+v", e)
+	}
+	if e := edges["pgbouncer>db"]; e.Fail != 4 || len(edges) != 3 {
+		t.Fatalf("dependency failure: %+v", edges)
+	}
+
+	// Frame 5: the counter restarted from zero → the increase is the new value.
+	_, edges = step(`http_total{route="/",status="200"} 2`)
+	if e := edges["clients>app"]; e.OK != 2 {
+		t.Fatalf("counter restart: %+v", edges)
+	}
+
+	// db goes down: one missed frame is forgiven (down_after: 2), the second means offline.
+	dbSrv.Close()
+	nodes, _ = step(`http_total{route="/",status="200"} 2`)
+	if nodes["db"].Up != 1 {
+		t.Fatalf("one miss is not an outage yet: %+v", nodes["db"])
+	}
+	nodes, _ = step(`http_total{route="/",status="200"} 2`)
+	if nodes["db"].Up != 0 || nodes["db"].Unknown {
+		t.Fatalf("db must be offline: %+v", nodes["db"])
+	}
+}
+
+func TestStoreHistory(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenStore(dir, 48*time.Hour, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Minute 59: writing crosses a segment boundary.
+	base := time.Date(2026, 11, 29, 21, 59, 0, 0, time.UTC)
+	up, down := NodeState{Up: 1, Want: 1}, NodeState{Up: 0, Want: 1}
+	for i := range 120 {
+		nodes := map[string]NodeState{"app": up, "db": up}
+		if i >= 70 && i < 75 {
+			nodes["db"] = down
+		}
+		var edges []Edge
+		switch {
+		case i == 10:
+			edges = []Edge{{From: "clients", To: "app", OK: 1}}
+		case i >= 70 && i < 75:
+			edges = []Edge{{From: "app", To: "db", Fail: 2, US: int64(1000 * (i - 68))}}
+		case i >= 100:
+			edges = []Edge{{From: "clients", To: "app", OK: 5}}
+		}
+		if _, err := st.Append(base.Add(time.Duration(i)*time.Second), nodes, edges); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ms := func(i int) int64 { return base.Add(time.Duration(i) * time.Second).UnixMilli() }
+
+	// The previous hour is gzipped in the background; reading works before and after.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "20261129-21.jsonl.gz")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the closed segment was not compressed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Raw frames from the middle: the first is a key frame and knows the edge seen earlier.
+	frames, step := st.Query(ms(72), ms(110), 0, 1000)
+	if step != 0 || len(frames) != 39 || !frames[0].Key {
+		t.Fatalf("%d frames, step %d, key %v", len(frames), step, frames[0].Key)
+	}
+	if frames[0].Nodes["db"] != down || frames[0].Nodes["app"] != up {
+		t.Fatalf("state at the start of the window: %+v", frames[0].Nodes)
+	}
+	var known bool
+	for _, s := range frames[0].Seen {
+		known = known || (s.From == "clients" && s.To == "app" && s.T == ms(10) && s.OK == 1)
+	}
+	if !known {
+		t.Fatalf("the key frame forgot an edge: %+v", frames[0].Seen)
+	}
+	if n := frames[3].Nodes["db"]; n != up { // second 75: db is back
+		t.Fatalf("state change in a frame: %+v", frames[3])
+	}
+
+	// Merged by 30 s: calls summed, the db outage still visible, worst latency kept.
+	frames, step = st.Query(ms(0), ms(119), 30_000, 1000)
+	if step != 30_000 || len(frames) != 4 {
+		t.Fatalf("%d intervals, step %d", len(frames), step)
+	}
+	if frames[2].Nodes["db"] != down || frames[3].Nodes["db"] != up {
+		t.Fatalf("worst state within the interval: %+v / %+v", frames[2].Nodes, frames[3].Nodes)
+	}
+	if e := frames[2].Edges; len(e) != 1 || e[0].Fail != 10 || e[0].US != 6000 {
+		t.Fatalf("sum of failures and worst latency: %+v", e)
+	}
+	if e := frames[3].Edges; len(e) != 1 || e[0].OK != 100 {
+		t.Fatalf("sum of calls: %+v", e)
+	}
+
+	// Restart: a new store remembers known edges and their latency.
+	st2, err := OpenStore(dir, 48*time.Hour, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := st2.st.Seen[[2]string{"app", "db"}]; !ok || e.US != 6000 {
+		t.Fatalf("edges forgotten after a restart: %+v", st2.st.Seen)
+	}
+
+	// Retention: three days later the old segments are gone.
+	if _, err := st2.Append(base.Add(72*time.Hour), map[string]NodeState{"app": up}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if segs := st2.segments(); len(segs) != 1 {
+		t.Fatalf("old segments are still there: %v", segs)
+	}
+}
+
+// Metrics as an OpenTelemetry Collector exports them: failures in a separate counter, plus a latency histogram.
+func TestServiceGraphMetrics(t *testing.T) {
+	var body atomic.Value
+	body.Store("")
+	col := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body.Load()) }))
+	defer col.Close()
+
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+nodes:
+  - { id: otelcol, kind: service, probe: { http: ["%s/metrics"] } }
+  - { id: api, kind: external }
+  - { id: redis, kind: external }
+calls:
+  - { metric: sg_total, as: total, on: [otelcol], from: $label.client, to: $label.server, alias: { shop-api: api } }
+  - { metric: sg_failed_total, as: fail, on: [otelcol], from: $label.client, to: $label.server, alias: { shop-api: api } }
+  - { latency: sg_seconds, on: [otelcol], from: $label.client, to: $label.server, alias: { shop-api: api } }
+`, strings.TrimPrefix(col.URL, "http://"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(cfg)
+	now := time.Unix(1_800_000_000, 0)
+	step := func(metrics string) map[string]Edge {
+		body.Store(metrics)
+		now = now.Add(time.Second)
+		_, edges := c.Tick(context.Background(), now)
+		m := map[string]Edge{}
+		for _, e := range edges {
+			m[e.From+">"+e.To] = e
+		}
+		return m
+	}
+	hist := func(b1, b2, b3, inf int) string {
+		l := `client="shop-api",server="redis"`
+		return fmt.Sprintf("sg_seconds_bucket{%s,le=\"0.001\"} %d\nsg_seconds_bucket{%s,le=\"0.01\"} %d\nsg_seconds_bucket{%s,le=\"0.1\"} %d\nsg_seconds_bucket{%s,le=\"+Inf\"} %d\n",
+			l, b1, l, b2, l, b3, l, inf)
+	}
+	calls := func(total, failed int) string {
+		return fmt.Sprintf("sg_total{client=\"shop-api\",server=\"redis\"} %d\nsg_failed_total{client=\"shop-api\",server=\"redis\"} %d\n", total, failed)
+	}
+
+	step(calls(50, 5) + hist(40, 48, 50, 50)) // the first scrape only primes
+
+	// 20 calls, 2 failed; all in the first bucket → p95 = 0.95 ms.
+	e := step(calls(70, 7) + hist(60, 68, 70, 70))["api>redis"]
+	if e.OK != 18 || e.Fail != 2 || e.US != 950 {
+		t.Fatalf("total minus failures, p95 in the first bucket: %+v", e)
+	}
+
+	// 5 calls under 1 ms, 5 between 10 and 100 ms → p95 = 10 + 90·0.9 = 91 ms.
+	e = step(calls(80, 7) + hist(65, 73, 80, 80))["api>redis"]
+	if e.OK != 10 || e.Fail != 0 || e.US != 91_000 {
+		t.Fatalf("p95 interpolation: %+v", e)
+	}
+
+	// The histogram arrives one frame late: the last latency is still attached.
+	e = step(calls(83, 7) + hist(65, 73, 80, 80))["api>redis"]
+	if e.OK != 3 || e.US != 91_000 {
+		t.Fatalf("latency kept while fresh: %+v", e)
+	}
+
+	// Slower than the highest finite bound: the answer is that bound.
+	e = step(calls(84, 7) + hist(65, 73, 80, 81))["api>redis"]
+	if e.US != 100_000 {
+		t.Fatalf("+Inf bucket: %+v", e)
+	}
+
+	// After `fade` silent frames the latency is forgotten.
+	for range cfg.Fade + 1 {
+		step(calls(84, 7) + hist(65, 73, 80, 81))
+	}
+	if e = step(calls(85, 7) + hist(65, 73, 80, 81))["api>redis"]; e.OK != 1 || e.US != 0 {
+		t.Fatalf("stale latency: %+v", e)
+	}
+}
+
+// Frames without latency stay readable; an edge without latency keeps the short form.
+func TestEdgeJSON(t *testing.T) {
+	var old Edge
+	if err := json.Unmarshal([]byte(`["app","redis",14,1]`), &old); err != nil || old.OK != 14 || old.Fail != 1 || old.US != 0 {
+		t.Fatalf("old format: %+v, %v", old, err)
+	}
+	b, _ := json.Marshal(old)
+	if string(b) != `["app","redis",14,1]` {
+		t.Fatalf("short form: %s", b)
+	}
+	b, _ = json.Marshal(Edge{From: "a", To: "b", OK: 2, US: 350})
+	var back Edge
+	if err := json.Unmarshal(b, &back); err != nil || string(b) != `["a","b",2,0,350]` || back.US != 350 {
+		t.Fatalf("with latency: %s, %+v, %v", b, back, err)
+	}
+	var seen Seen
+	if err := json.Unmarshal([]byte(`["a","b",1700000000000,2,0]`), &seen); err != nil || seen.OK != 2 {
+		t.Fatalf("old seen format: %+v, %v", seen, err)
+	}
+}
+
+// An exporter next to a store is scraped for metrics but does not keep the node alive.
+func TestScrapeAndGauge(t *testing.T) {
+	var body atomic.Value
+	body.Store("")
+	exp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body.Load()) }))
+	defer exp.Close()
+	expAddr := strings.TrimPrefix(exp.URL, "http://")
+	dbSrv := httptest.NewServer(http.NotFoundHandler())
+	dbAddr := strings.TrimPrefix(dbSrv.URL, "http://")
+
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+tick: 1s
+nodes:
+  - { id: pgbouncer, kind: store, probe: { tcp: ["%s"], scrape: ["%s/metrics"] } }
+  - { id: db, kind: store, probe: { tcp: ["%s"] } }
+  - { id: standby, kind: store, probe: { tcp: ["127.0.0.1:1"], scrape: ["%s/metrics"] } }
+calls:
+  - { metric: queries_total, on: [pgbouncer], to: db, match: { database: shop } }
+gauges:
+  - { metric: lag_seconds, on: [standby], name: lag, unit: s, warn: 30 }
+`, dbAddr, expAddr, dbAddr, expAddr)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(cfg)
+	now := time.Unix(1_800_000_000, 0)
+	step := func(metrics string) (map[string]NodeState, []Edge) {
+		body.Store(metrics)
+		now = now.Add(time.Second)
+		return c.Tick(context.Background(), now)
+	}
+
+	step("queries_total{database=\"shop\"} 10\nlag_seconds 0")
+	nodes, edges := step("queries_total{database=\"shop\"} 17\nqueries_total{database=\"other\"} 5\nlag_seconds{slot=\"a\"} 1.234\nlag_seconds{slot=\"b\"} 47.3")
+	if len(edges) != 1 || edges[0] != (Edge{From: "pgbouncer", To: "db", OK: 7}) {
+		t.Fatalf("calls from a scrape address: %+v", edges)
+	}
+	if nodes["pgbouncer"] != (NodeState{Up: 1, Want: 1}) {
+		t.Fatalf("a scrape address is not a replica: %+v", nodes["pgbouncer"])
+	}
+	// the standby does not answer: the exporter must not make it look alive
+	if got := nodes["standby"]; got != (NodeState{Up: 0, Want: 1, Has: true, Val: 47}) {
+		t.Fatalf("gauge: the highest series, two significant digits: %+v", got)
+	}
+	if nodes["db"].Has {
+		t.Fatalf("a node without a gauge got a value: %+v", nodes["db"])
+	}
+
+	// the exporter is gone: the value is dropped after down_after frames
+	exp.Close()
+	step("")
+	step("")
+	if nodes, _ = step(""); nodes["standby"].Has {
+		t.Fatalf("a stale gauge must disappear: %+v", nodes["standby"])
+	}
+
+	for v, want := range map[float64]float64{0: 0, 0.04: 0, 0.26: 0.3, 1.234: 1.2, 47.3: 47, 1234: 1200} {
+		if got := roundGauge(v); math.Abs(got-want) > 1e-9 {
+			t.Errorf("roundGauge(%v) = %v, want %v", v, got, want)
+		}
+	}
+	if m := worse(NodeState{Up: 1, Want: 1, Has: true, Val: 3}, NodeState{Up: 0, Want: 1, Has: true, Val: 1}); m != (NodeState{Up: 0, Want: 1, Has: true, Val: 3}) {
+		t.Errorf("worse: %+v", m)
+	}
+
+	for _, bad := range []string{
+		"gauges:\n  - { metric: m, on: [db] }",                                        // no http or scrape address on the node
+		"gauges:\n  - { metric: m, on: [standby] }\n  - { metric: k, on: [standby] }", // two gauges on one node
+		"gauges:\n  - { metric: m }",
+	} {
+		raw := fmt.Sprintf("nodes:\n  - { id: db, kind: store, probe: { tcp: [\"x:1\"] } }\n  - { id: standby, kind: store, probe: { tcp: [\"x:1\"], scrape: [\"x:2/metrics\"] } }\n%s\n", bad)
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Errorf("config must be rejected: %s", bad)
+		}
+	}
+}
+
+// /api/config carries a version and every stream starts by naming it.
+func TestConfigVersion(t *testing.T) {
+	version := func(cfg *Config) string {
+		srv := httptest.NewServer(routes(cfg, nil, &Hub{subs: map[chan []byte]struct{}{}}, "", "'self'", false))
+		defer srv.Close()
+		res, err := http.Get(srv.URL + "/api/config")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v struct{ Version string }
+		json.NewDecoder(res.Body).Decode(&v)
+		res.Body.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/stream", nil)
+		res, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		want := "retry: 2000\n\nevent: config\ndata: " + v.Version + "\n\n"
+		buf := make([]byte, len(want))
+		if _, err := io.ReadFull(res.Body, buf); err != nil || string(buf) != want {
+			t.Fatalf("stream starts with %q (%v), want %q", buf, err, want)
+		}
+		return v.Version
+	}
+	cfg, err := LoadConfig("replaymap.example.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := version(cfg)
+	if b := version(cfg); a == "" || a != b {
+		t.Fatalf("version is not stable: %q, %q", a, b)
+	}
+	cfg.Nodes[0].Title += " (renamed)"
+	if c := version(cfg); c == a {
+		t.Fatalf("version did not change with the topology: %q", c)
+	}
+}
+
+// External checks: any status below 500 means reachable; the first frames carry "no data".
+func TestExternalProbe(t *testing.T) {
+	status := http.StatusUnauthorized
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadAddr := dead.Listener.Addr().String()
+	dead.Close()
+
+	cfg, err := ParseConfig([]byte(`
+tick: 200ms
+nodes:
+  - { id: app, kind: service, probe: { tcp: ["127.0.0.1:1"] }, needs: [api, cloud, plain] }
+  - { id: api, kind: external, probe: { url: ["` + srv.URL + `/v1/"], every: 5s } }
+  - { id: cloud, kind: external, probe: { url: ["` + srv.URL + `/"], tcp: ["` + deadAddr + `"] } }
+  - { id: plain, kind: external }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := cfg.byID["cloud"]; n.Replicas != 2 || time.Duration(n.Probe.Every) != time.Minute {
+		t.Fatalf("cloud: replicas %d, every %s", n.Replicas, time.Duration(n.Probe.Every))
+	}
+	c := NewCollector(cfg)
+	now := time.Now()
+	wait := func(want func(map[string]NodeState) bool) map[string]NodeState {
+		t.Helper()
+		var nodes map[string]NodeState
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if nodes, _ = c.Tick(context.Background(), now); want(nodes) {
+				return nodes
+			}
+		}
+		t.Fatalf("state did not settle: %+v", nodes)
+		return nil
+	}
+	first, _ := c.Tick(context.Background(), now)
+	if _, ok := first["plain"]; ok {
+		t.Error("an external node without checks must have no state")
+	}
+	nodes := wait(func(n map[string]NodeState) bool {
+		return !n["api"].Unknown && n["cloud"].Up == 1 && !n["cloud"].Unknown
+	})
+	if s := nodes["api"]; s.Up != 1 || s.Want != 1 {
+		t.Errorf("api (401 is an answer): %+v", s)
+	}
+	if s := nodes["cloud"]; s.Up != 1 || s.Want != 2 {
+		t.Errorf("cloud (one of two addresses refuses): %+v", s)
+	}
+	// Within the interval the address is not asked again.
+	before := hits.Load()
+	for i := 0; i < 20; i++ {
+		c.Tick(context.Background(), now.Add(time.Duration(i)*200*time.Millisecond))
+	}
+	if hits.Load() != before {
+		t.Errorf("checked again within the interval: %d → %d requests", before, hits.Load())
+	}
+	// After the interval the check repeats; a 5xx turns the node red.
+	status = http.StatusBadGateway
+	now = now.Add(6 * time.Second)
+	if s := wait(func(n map[string]NodeState) bool { return n["api"].Up == 0 })["api"]; s.Unknown || s.Want != 1 {
+		t.Errorf("api after 502: %+v", s)
+	}
+}
+
+func TestExternalProbeConfig(t *testing.T) {
+	for name, y := range map[string]string{
+		"url on a service": `nodes: [{ id: a, kind: service, probe: { tcp: ["a:1"], url: ["https://x/"] } }]`,
+		"http on external": `nodes: [{ id: a, kind: external, probe: { http: ["a:1/metrics"] } }]`,
+		"not a URL":        `nodes: [{ id: a, kind: external, probe: { url: ["api.example.com"] } }]`,
+		"every too short":  `nodes: [{ id: a, kind: external, probe: { url: ["https://x/"], every: 1s } }]`,
+		"every alone":      `nodes: [{ id: a, kind: external, probe: { every: 30s } }]`,
+	} {
+		if _, err := ParseConfig([]byte(y)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// A role follows its metric on every frame; an unlisted value shows no role.
+func TestRole(t *testing.T) {
+	replica := "0"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "pg_replication_is_replica %s\npg_up 1\n", replica)
+	}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+	cfg, err := ParseConfig([]byte(`
+tick: 200ms
+nodes:
+  - { id: db, kind: store, probe: { tcp: ["` + addr + `"], scrape: ["` + addr + `/metrics"] } }
+roles:
+  - { metric: pg_replication_is_replica, on: [db], values: { "0": primary, "1": standby } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(cfg)
+	now := time.Now()
+	role := func() string {
+		now = now.Add(200 * time.Millisecond)
+		nodes, _ := c.Tick(context.Background(), now)
+		return nodes["db"].Role
+	}
+	if got := role(); got != "primary" {
+		t.Fatalf("role = %q, want primary", got)
+	}
+	replica = "1"
+	if got := role(); got != "standby" {
+		t.Fatalf("after failover role = %q, want standby", got)
+	}
+	replica = "7"
+	role()
+	now = now.Add(time.Second) // an unlisted value: the old role fades after the grace period
+	if got := role(); got != "" {
+		t.Fatalf("unlisted value: role = %q, want none", got)
+	}
+	for name, y := range map[string]string{
+		"no values":   `nodes: [{ id: a, kind: store, probe: { tcp: ["a:1"], scrape: ["a:2/m"] } }]` + "\nroles: [{ metric: m, on: [a] }]",
+		"not scraped": `nodes: [{ id: a, kind: store, probe: { tcp: ["a:1"] } }]` + "\nroles: [{ metric: m, on: [a], values: { \"0\": x } }]",
+	} {
+		if _, err := ParseConfig([]byte(y)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// A tag with a space or a repeated tag is a config error.
+func TestTags(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`nodes:
+  - { id: db, kind: store, tags: [data, critical], probe: { tcp: ["db:5432"] } }
+  - { id: api, kind: external, tags: [ext-api] }
+  - { id: plain, kind: external }`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cfg.byID["db"].Tags, ","); got != "data,critical" {
+		t.Errorf("tags: %q", got)
+	}
+	for name, y := range map[string]string{
+		"space in a tag": `nodes: [{ id: a, kind: external, tags: ["two words"] }]`,
+		"repeated tag":   `nodes: [{ id: a, kind: external, tags: [x, x] }]`,
+		"empty tag":      `nodes: [{ id: a, kind: external, tags: [""] }]`,
+	} {
+		if _, err := ParseConfig([]byte(y)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}

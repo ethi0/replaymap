@@ -1,0 +1,565 @@
+package main
+
+import (
+	"context"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// NodeState is a node's state in one frame: replicas up out of the expected number.
+type NodeState struct {
+	Up      int  `json:"u"`
+	Want    int  `json:"w"`
+	Unknown bool `json:"x,omitempty"` // optional node that has not answered yet
+
+	// Gauge value; Has tells "no value" from zero.
+	Has bool    `json:"h,omitempty"`
+	Val float64 `json:"v,omitempty"`
+
+	// Current role, e.g. "primary"; empty = unknown.
+	Role string `json:"r,omitempty"`
+}
+
+// worse merges two states of a node: fewer replicas up, highest gauge value.
+func worse(a, b NodeState) NodeState {
+	m := a
+	if !b.Unknown && b.Up < a.Up {
+		m = b
+	}
+	m.Has, m.Val = a.Has || b.Has, max(a.Val, b.Val)
+	if m.Role == "" {
+		m.Role = a.Role + b.Role // whichever of the two knows it
+		if a.Role != "" && b.Role != "" {
+			m.Role = b.Role
+		}
+	}
+	return m
+}
+
+// gaugeVal is the last gauge value read for a node.
+type gaugeVal struct {
+	v  float64
+	at time.Time
+}
+
+// roleVal is the last role read for a node.
+type roleVal struct {
+	text string
+	at   time.Time
+}
+
+// roundGauge keeps two significant digits (never finer than 0.1) to keep noise out of the history.
+func roundGauge(v float64) float64 {
+	if v == 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	step := max(math.Pow(10, math.Floor(math.Log10(math.Abs(v)))-1), 0.1)
+	return math.Round(v/step) * step
+}
+
+// Edge is the "from → to" calls of one frame.
+type Edge struct {
+	From, To string
+	OK, Fail int64
+	US       int64 // p95 latency in microseconds; 0 = unknown
+
+	total int64 // calls from an "as: total" rule: successes = total − failures
+}
+
+// Source produces frames: the Collector (probes and metrics) or Demo.
+type Source interface {
+	Tick(ctx context.Context, now time.Time) (map[string]NodeState, []Edge)
+}
+
+type replica struct {
+	lastOK time.Time
+	series map[string]float64 // previous values of the series
+	primed bool               // the first scrape only remembers values
+}
+
+// latency is the last latency of an edge; its counter and histogram may arrive in different frames.
+type latency struct {
+	us int64
+	at time.Time
+}
+
+type Collector struct {
+	cfg    *Config
+	client *http.Client
+	lookup func(ctx context.Context, host string) ([]string, error)
+	want   map[string]bool
+	reps   map[string]map[string]*replica // node → ip:port → replica
+	aux    map[string]map[string]*replica // same for scrape addresses: series only, no liveness
+	gauges map[string]gaugeVal
+	roles  map[string]roleVal
+	alive  map[string]bool // node has answered at least once
+	lat    map[[2]string]latency
+
+	// Checks of external nodes run in the background; a frame only reads the last results.
+	extClient *http.Client
+	extMu     sync.Mutex
+	ext       map[string]*extCheck // node id + "\x00" + address
+}
+
+// extCheck is the last check result of one external address.
+type extCheck struct {
+	started time.Time
+	running bool
+	done    bool // at least one check has finished
+	ok      bool
+}
+
+func NewCollector(cfg *Config) *Collector {
+	return &Collector{
+		cfg:    cfg,
+		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second}},
+		lookup: net.DefaultResolver.LookupHost,
+		want:   cfg.metrics(),
+		reps:   map[string]map[string]*replica{},
+		aux:    map[string]map[string]*replica{},
+		gauges: map[string]gaugeVal{},
+		roles:  map[string]roleVal{},
+		alive:  map[string]bool{},
+		lat:    map[[2]string]latency{},
+		extClient: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: &http.Transport{MaxIdleConnsPerHost: 1, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 8 * time.Second},
+		},
+		ext: map[string]*extCheck{},
+	}
+}
+
+// reachable checks an external address: a URL (any status below 500 counts) or host:port (TCP connect).
+func (c *Collector) reachable(addr string, isURL bool) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !isURL {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "replaymap")
+	resp, err := c.extClient.Do(req)
+	if err != nil {
+		return false
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	return resp.StatusCode < 500
+}
+
+// external starts the checks that are due and returns the node's state; no data until the first result.
+func (c *Collector) external(n *Node, now time.Time) NodeState {
+	c.extMu.Lock()
+	defer c.extMu.Unlock()
+	st := NodeState{Want: n.Replicas, Unknown: true}
+	check := func(addr string, isURL bool) {
+		key := n.ID + "\x00" + addr
+		e := c.ext[key]
+		if e == nil {
+			e = &extCheck{}
+			c.ext[key] = e
+		}
+		if !e.running && (e.started.IsZero() || now.Sub(e.started) >= time.Duration(n.Probe.Every)) {
+			e.running, e.started = true, now
+			go func() {
+				ok := c.reachable(addr, isURL)
+				c.extMu.Lock()
+				e.ok, e.done, e.running = ok, true, false
+				c.extMu.Unlock()
+			}()
+		}
+		if e.done {
+			st.Unknown = false
+			if e.ok {
+				st.Up++
+			}
+		}
+	}
+	for _, u := range n.Probe.URL {
+		check(u, true)
+	}
+	for _, t := range n.Probe.TCP {
+		check(t, false)
+	}
+	return st
+}
+
+type probeResult struct {
+	node    *Node
+	addr    string
+	scraped bool
+	aux     bool // scrape address: metrics only
+	samples []sample
+}
+
+// buckets is the per-frame increase of one histogram: upper bound → cumulative count.
+type buckets map[float64]float64
+
+func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeState, []Edge) {
+	tick := time.Duration(c.cfg.Tick)
+	ctx, cancel := context.WithTimeout(ctx, max(tick-100*time.Millisecond, 150*time.Millisecond))
+	defer cancel()
+
+	var (
+		mu  sync.Mutex
+		ok  []probeResult
+		wg  sync.WaitGroup
+		run = func(n *Node, target string, isHTTP, aux bool) {
+			defer wg.Done()
+			hostport, path, _ := strings.Cut(target, "/")
+			host, port, err := net.SplitHostPort(hostport)
+			if err != nil {
+				return
+			}
+			ips := []string{host}
+			if net.ParseIP(host) == nil {
+				if ips, err = c.lookup(ctx, host); err != nil {
+					return // name does not resolve: no instances
+				}
+			}
+			var inner sync.WaitGroup
+			for _, ip := range ips {
+				inner.Add(1)
+				go func(addr string) {
+					defer inner.Done()
+					r := probeResult{node: n, addr: addr, scraped: isHTTP, aux: aux}
+					if isHTTP {
+						body, err := c.get(ctx, "http://"+addr+"/"+path)
+						if err != nil {
+							return
+						}
+						r.samples = parseSamples(body, c.want)
+					} else {
+						conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+						if err != nil {
+							return
+						}
+						conn.Close()
+					}
+					mu.Lock()
+					ok = append(ok, r)
+					mu.Unlock()
+				}(net.JoinHostPort(ip, port))
+			}
+			inner.Wait()
+		}
+	)
+	for i := range c.cfg.Nodes {
+		n := &c.cfg.Nodes[i]
+		if n.Kind == "external" {
+			continue // checked on their own schedule, see external()
+		}
+		for _, t := range n.Probe.HTTP {
+			wg.Add(1)
+			go run(n, t, true, false)
+		}
+		for _, t := range n.Probe.TCP {
+			wg.Add(1)
+			go run(n, t, false, false)
+		}
+		for _, t := range n.Probe.Scrape {
+			wg.Add(1)
+			go run(n, t, true, true)
+		}
+	}
+	wg.Wait()
+
+	acc := map[[2]string]*Edge{}
+	hist := map[[2]string]buckets{}
+	seenGauge := map[string]float64{}
+	seenRole := map[string]string{}
+	for _, r := range ok {
+		byNode := c.reps
+		if r.aux {
+			byNode = c.aux
+		}
+		reps := byNode[r.node.ID]
+		if reps == nil {
+			reps = map[string]*replica{}
+			byNode[r.node.ID] = reps
+		}
+		rep := reps[r.addr]
+		if rep == nil {
+			rep = &replica{}
+			reps[r.addr] = rep
+		}
+		rep.lastOK = now
+		if !r.aux {
+			c.alive[r.node.ID] = true
+		}
+		if !r.scraped {
+			continue
+		}
+		cur := make(map[string]float64, len(r.samples))
+		for _, s := range r.samples {
+			cur[s.key] = s.value
+			if g := r.node.gauge; g != nil && g.Metric == s.name && all(g.match, s.labels) {
+				if v, seen := seenGauge[r.node.ID]; !seen || s.value > v {
+					seenGauge[r.node.ID] = s.value
+				}
+			}
+			if ro := r.node.role; ro != nil && ro.Metric == s.name && all(ro.match, s.labels) {
+				if text, ok := ro.Values[strconv.FormatFloat(s.value, 'g', -1, 64)]; ok {
+					seenRole[r.node.ID] = text
+				}
+			}
+			if !rep.primed {
+				continue
+			}
+			// A new series starts from zero; a value below the previous one means a restart.
+			delta := s.value
+			if prev, seen := rep.series[s.key]; seen && s.value >= prev {
+				delta = s.value - prev
+			}
+			// Zero increases pass too: a histogram needs all of its bounds.
+			c.route(acc, hist, r.node, s, delta)
+		}
+		rep.series, rep.primed = cur, true
+	}
+	for k, b := range hist {
+		if us := quantileUS(b, 0.95); us > 0 {
+			c.lat[k] = latency{us, now}
+		}
+	}
+
+	// One slow scrape is not an outage: a replica stays alive for down_after frames.
+	grace := time.Duration(c.cfg.DownAfter-1)*tick + tick/2
+	for id, v := range seenGauge {
+		c.gauges[id] = gaugeVal{roundGauge(v), now}
+	}
+	for id, text := range seenRole {
+		c.roles[id] = roleVal{text, now}
+	}
+	nodes := map[string]NodeState{}
+	for i := range c.cfg.Nodes {
+		n := &c.cfg.Nodes[i]
+		if n.Kind == "external" {
+			if n.probed() {
+				nodes[n.ID] = c.external(n, now)
+			}
+			continue
+		}
+		st := NodeState{Want: n.Replicas, Unknown: n.Optional && !c.alive[n.ID]}
+		for addr, rep := range c.reps[n.ID] {
+			switch age := now.Sub(rep.lastOK); {
+			case age <= grace:
+				st.Up++
+			case age > time.Minute:
+				delete(c.reps[n.ID], addr) // an old IP address will not come back
+			}
+		}
+		if g, ok := c.gauges[n.ID]; ok && now.Sub(g.at) <= grace {
+			st.Has, st.Val = true, g.v
+		}
+		if ro, ok := c.roles[n.ID]; ok && now.Sub(ro.at) <= grace {
+			st.Role = ro.text
+		}
+		for addr, rep := range c.aux[n.ID] {
+			if now.Sub(rep.lastOK) > time.Minute {
+				delete(c.aux[n.ID], addr)
+			}
+		}
+		nodes[n.ID] = st
+	}
+	edges := c.cfg.finish(acc)
+	// Latency is attached only while it is fresh.
+	fresh := time.Duration(c.cfg.Fade) * tick
+	for i := range edges {
+		k := [2]string{edges[i].From, edges[i].To}
+		if l, ok := c.lat[k]; ok && now.Sub(l.at) <= fresh {
+			edges[i].US = l.us
+		}
+	}
+	for k, l := range c.lat {
+		if now.Sub(l.at) > fresh {
+			delete(c.lat, k)
+		}
+	}
+	return nodes, edges
+}
+
+func (c *Collector) get(ctx context.Context, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+// route applies the calls rules to the increase of one series.
+func (c *Collector) route(acc map[[2]string]*Edge, hist map[[2]string]buckets, self *Node, s sample, delta float64) {
+	for i := range c.cfg.Calls {
+		r := &c.cfg.Calls[i]
+		isCalls := r.Metric != "" && r.Metric == s.name
+		isLatency := r.Latency != "" && r.Latency+"_bucket" == s.name
+		if !isCalls && !isLatency {
+			continue
+		}
+		if (r.on != nil && !r.on[self.ID]) || !all(r.match, s.labels) || anyOf(r.skip, s.labels) {
+			continue
+		}
+		from, to := r.end(c.cfg, r.From, self, s.labels), r.end(c.cfg, r.To, self, s.labels)
+		if from == "" || to == "" || from == to {
+			continue
+		}
+		if isLatency {
+			le, err := strconv.ParseFloat(s.labels["le"], 64)
+			if err != nil {
+				continue
+			}
+			k := [2]string{from, to}
+			if hist[k] == nil {
+				hist[k] = buckets{}
+			}
+			hist[k][le] += delta // replicas and label sets add up into one edge
+			continue
+		}
+		n := int64(math.Round(delta))
+		switch {
+		case n <= 0:
+		case r.As == "total":
+			edge(acc, from, to).total += n
+		default:
+			add(acc, from, to, n, r.As == "fail" || (len(r.fail) > 0 && all(r.fail, s.labels)))
+		}
+	}
+}
+
+// quantileUS estimates a histogram quantile in microseconds (bounds are seconds), like histogram_quantile.
+func quantileUS(b buckets, q float64) int64 {
+	bounds := make([]float64, 0, len(b))
+	for le := range b {
+		bounds = append(bounds, le)
+	}
+	sort.Float64s(bounds)
+	if len(bounds) == 0 {
+		return 0
+	}
+	total := b[bounds[len(bounds)-1]]
+	if total <= 0 {
+		return 0
+	}
+	rank := q * total
+	prevLE, prevN := 0.0, 0.0
+	for _, le := range bounds {
+		n := b[le]
+		if n >= rank {
+			if math.IsInf(le, 1) {
+				return int64(prevLE * 1e6)
+			}
+			v := le
+			if n > prevN {
+				v = prevLE + (le-prevLE)*(rank-prevN)/(n-prevN)
+			}
+			return max(int64(v*1e6), 1)
+		}
+		prevLE, prevN = le, n
+	}
+	return int64(prevLE * 1e6)
+}
+
+func (r *Rule) end(cfg *Config, spec string, self *Node, labels map[string]string) string {
+	switch {
+	case spec == "$self":
+		return self.ID
+	case strings.HasPrefix(spec, "$label."):
+		v := labels[strings.TrimPrefix(spec, "$label.")]
+		if a, ok := r.Alias[v]; ok {
+			v = a
+		}
+		if cfg.byID[v] == nil {
+			return "" // dependency that is not in the topology
+		}
+		return v
+	}
+	return spec
+}
+
+func all(res map[string]*regexp.Regexp, labels map[string]string) bool {
+	for k, re := range res {
+		if !re.MatchString(labels[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+func anyOf(res map[string]*regexp.Regexp, labels map[string]string) bool {
+	for k, re := range res {
+		if re.MatchString(labels[k]) {
+			return true
+		}
+	}
+	return false
+}
+
+func edge(acc map[[2]string]*Edge, from, to string) *Edge {
+	k := [2]string{from, to}
+	e := acc[k]
+	if e == nil {
+		e = &Edge{From: from, To: to}
+		acc[k] = e
+	}
+	return e
+}
+
+func add(acc map[[2]string]*Edge, from, to string, n int64, fail bool) {
+	if e := edge(acc, from, to); fail {
+		e.Fail += n
+	} else {
+		e.OK += n
+	}
+}
+
+// finish settles "as: total" counters, adds relay hops (pgbouncer → db) and sorts the edges.
+func (cfg *Config) finish(acc map[[2]string]*Edge) []Edge {
+	direct := make([]Edge, 0, len(acc))
+	for _, e := range acc {
+		e.OK += max(e.total-e.Fail, 0)
+		e.total = 0
+		direct = append(direct, *e)
+	}
+	for _, e := range direct {
+		for hop := cfg.byID[e.To]; hop != nil && hop.Relay != ""; hop = cfg.byID[hop.Relay] {
+			add(acc, hop.ID, hop.Relay, e.OK, false)
+			add(acc, hop.ID, hop.Relay, e.Fail, true)
+		}
+	}
+	out := make([]Edge, 0, len(acc))
+	for _, e := range acc {
+		if e.OK+e.Fail > 0 {
+			out = append(out, *e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].From != out[j].From {
+			return out[i].From < out[j].From
+		}
+		return out[i].To < out[j].To
+	})
+	return out
+}

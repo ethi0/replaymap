@@ -1,0 +1,28 @@
+# replaymap + OpenTelemetry Collector + a trace generator: a map built from traces.
+#   docker compose up --build        then open http://localhost:9120 (REPLAYMAP_PORT=... if the port is taken)
+services:
+  otel-collector:
+    image: ${HUB:-docker.io}/otel/opentelemetry-collector-contrib:0.128.0
+    command: ["--config=/etc/otelcol/config.yml"]
+    volumes:
+      - ./otel-collector.yml:/etc/otelcol/config.yml:ro
+    ports: ["4318:4318"]
+
+  replaymap:
+    build: ../..
+    command: ["-config", "/etc/replaymap/replaymap.yml", "-data", "/data"]
+    volumes:
+      - ./replaymap.yml:/etc/replaymap/replaymap.yml:ro
+      - replaymap_data:/data
+    ports: ["${REPLAYMAP_PORT:-9120}:9120"]
+    read_only: true
+
+  # Made-up traffic: web → api → redis / postgres, sent as OTLP/HTTP JSON.
+  tracegen:
+    image: ${HUB:-docker.io}/library/python:3.13-alpine
+    command: ["python", "/tracegen.py", "http://otel-collector:4318"]
+    volumes:
+      - ./tracegen.py:/tracegen.py:ro
+
+volumes:
+  replaymap_data:

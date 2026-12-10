@@ -1,0 +1,74 @@
+# replaymap in Kubernetes: topology in a ConfigMap, one replica with a volume for history, a ClusterIP Service.
+# Adapt the image, the storage class and the topology; see docs/kubernetes.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: replaymap
+data:
+  replaymap.yml: |
+    title: my cluster
+    nodes:
+      - { id: clients, kind: external, tier: 0, needs: [api] }
+      # api-pods is a headless Service: it resolves to pod IPs, every pod is one replica
+      - { id: api, kind: service, tier: 1, replicas: 2, probe: { http: ["api-pods.shop.svc:8080/metrics"] }, needs: [postgres] }
+      - { id: postgres, kind: store, tier: 2, probe: { tcp: ["postgres.shop.svc:5432"] } }
+    calls:
+      - { metric: http_requests_total, from: clients, skip: { route: "/healthz|/metrics" }, fail: { status: "5.." } }
+      - { metric: dep_calls_total, to: $label.dep, fail: { result: error } }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: replaymap
+spec:
+  serviceName: replaymap
+  replicas: 1
+  selector:
+    matchLabels: { app: replaymap }
+  template:
+    metadata:
+      labels: { app: replaymap }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: replaymap
+          image: registry.example.com/tools/replaymap:1
+          args: ["-config", "/etc/replaymap/replaymap.yml", "-data", "/data"]
+          ports:
+            - { name: http, containerPort: 9120 }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/replaymap, readOnly: true }
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: config
+          configMap: { name: replaymap }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 2Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: replaymap
+spec:
+  selector: { app: replaymap }
+  ports:
+    - { name: http, port: 9120, targetPort: http }

@@ -1,0 +1,100 @@
+# replaymap — a live map of calls between services
+
+replaymap draws the services and stores of a system as a graph and shows, frame by frame (one frame per second), who
+called whom, what failed, how long the calls took and how many replicas of every node are alive. History is kept
+for seven days and can be replayed.
+
+One static Go binary with the UI embedded, one YAML file with the topology, history in plain files on disk. No
+database, no dependency on Prometheus or Grafana: replaymap reads `/metrics` endpoints itself.
+
+```
+/metrics of services ─┐
+/metrics of an OTel   ├─► replaymap: one poll per frame ─► frame ─┬─► history files (one per hour, gzip, 7 days)
+  Collector (traces)  │   • live replicas of a node               └─► SSE ─► browser (SVG)
+TCP ports of stores ──┘   • counter increase = calls
+                          • histogram increase = latency
+```
+
+## Try it
+
+Made-up traffic, no services needed:
+
+```bash
+go run . -config replaymap.example.yml -demo      # http://localhost:9120
+```
+
+A map built from traces (replaymap + OpenTelemetry Collector + a trace generator):
+
+```bash
+cd examples/otel && docker compose up --build  # http://localhost:9120
+```
+
+## Documentation
+
+| | |
+|---|---|
+| [docs/integration.md](docs/integration.md) | **start here**: what your infrastructure has to provide for replaymap to see it |
+| [docs/configuration.md](docs/configuration.md) | `replaymap.yml` reference: nodes, probes, rules; flags and environment variables |
+| [docs/opentelemetry.md](docs/opentelemetry.md) | calls and latency from traces through an OpenTelemetry Collector |
+| [docs/kubernetes.md](docs/kubernetes.md) | running in Kubernetes; manifests in `examples/kubernetes/` |
+| [docs/api.md](docs/api.md) | HTTP API and the frame format; embedding into Grafana |
+
+## Reading the graph
+
+| What you see | What it means |
+|---|---|
+| Green line | a call to a service in the current frame |
+| Blue line | a call to a store |
+| Amber line | the call was slower than the `slow` threshold |
+| Line turns grey | no calls; the colour fades over `fade` frames (8), the link itself stays |
+| Red dashed line | the last frame with calls had only failures. Stays until a successful call passes over the same link |
+| Sparse dashes | the dependency is declared in `needs`, no call has been seen yet |
+| Thickness and number | calls per frame; `12 3✕` is twelve calls, three of them failed |
+| Dot in a node, `2/3` | replicas answering out of the expected: green — all, yellow — some, red — none |
+| Dashed frame | an external node, or an optional node that has never answered. An external node with `probe.url` / `probe.tcp` is coloured by reachability like any other |
+| Cut corners / rounded / pill | worker / service / store |
+| Coloured bar under the name | group (domain). The group buttons above the graph highlight a group |
+| `#tag` buttons | tags (`tags` in the config): labels across groups — core, data, cache, external APIs. A click focuses the map on a tag |
+
+Clicking a node dims everything but its links and lists its incoming and outgoing calls on the right, with their
+age and latency (p95). Clicking a link puts that one link in focus — it and its two ends stay, the rest dims, and
+its last calls are shown on the right; a second click on it (or a click on empty space, or `Esc`) clears the focus.
+A node with a role (`roles` in the config: primary / standby, read from a metric) prints it next to the name. A link without calls for longer than `REPLAYMAP_FORGET` (a day) disappears from the graph.
+
+Below the graph: the activity strip (bar height — number of calls, red part — failures, red line at the bottom —
+some node is down) and the scrubber. Keys: space — pause, ←/→ — one frame.
+
+History: "window" is the last 15 minutes … 7 days, "until" is the end of the window (empty = now). In long windows
+frames are merged: calls are summed, a node gets its worst state and a link its worst latency within the interval,
+so a short outage is not lost. "Detail ±5 min" opens ten minutes around the current frame second by second.
+
+## What replaymap does not do
+
+- **No authentication, no TLS.** Like Prometheus, it is meant for an internal network; put it behind a reverse proxy
+  with authentication to expose it.
+- **No authentication towards the endpoints it scrapes.** `/metrics` must be reachable over plain HTTP from replaymap.
+- **No Prometheus API source.** replaymap scrapes endpoints directly; it cannot yet query an existing Prometheus.
+- **No per-request chains.** replaymap shows edges ("api called redis 14 times, p95 1.2 ms"), not "this request caused
+  that one". That needs a trace store (Tempo, Jaeger).
+- **No Helm chart.** Plain manifests in `examples/kubernetes/`.
+- **Topology is written by hand.** A label value that matches no node id is dropped, not turned into a node.
+- **One instance.** History lives on its disk.
+
+## Code
+
+| File | |
+|---|---|
+| `config.go` | parsing and validation of `replaymap.yml` |
+| `collect.go`, `promtext.go` | probing, reading counters and histograms, `calls` rules |
+| `store.go` | history: segments, key frames, merging, compression, retention |
+| `main.go` | frame loop, SSE, HTTP |
+| `demo.go` | made-up traffic |
+| `web/` | UI (SVG, no build step, no external libraries); strings in `web/i18n.js` (English, Russian) |
+
+```bash
+gofmt -l . && go vet ./... && go test ./...
+```
+
+## License
+
+[Apache License 2.0](LICENSE).

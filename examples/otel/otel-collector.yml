@@ -1,0 +1,32 @@
+# OpenTelemetry Collector (contrib) for replaymap: traces in, service-graph metrics out.
+# Traces go to :4317 (gRPC) or :4318 (HTTP); replaymap scrapes :8889/metrics. See docs/opentelemetry.md.
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 0.0.0.0:4317 }
+      http: { endpoint: 0.0.0.0:4318 }
+
+connectors:
+  # Pairs client and server spans; each pair is one call "client → server".
+  servicegraph:
+    # replaymap reads the metrics every frame, so flush as often.
+    metrics_flush_interval: 1s
+    latency_histogram_buckets: [1ms, 2ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]
+    # How long a client span waits for its server span. A call to something without traces
+    # (a database, an external API) is reported only after this wait.
+    store: { ttl: 2s, max_items: 50000 }
+    virtual_node_peer_attributes: [peer.service, db.system.name, db.system, server.address]
+    virtual_node_extra_label: false
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [servicegraph]
+    metrics:
+      receivers: [servicegraph]
+      exporters: [prometheus]

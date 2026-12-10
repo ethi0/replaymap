@@ -1,0 +1,21 @@
+# Formatting, vet, tests (collector, history, config parsing — the shipped example configs included).
+name: ci
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go run . -config replaymap.example.yml -check
+      - run: go run . -config examples/otel/replaymap.yml -check

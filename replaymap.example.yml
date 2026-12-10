@@ -1,0 +1,65 @@
+# Example topology: graph nodes and the rules that turn Prometheus counters into calls.
+# Keys are described in docs/configuration.md. A DNS name resolves to all of its IPs; every IP is one replica.
+
+title: shop       # shown in the page header
+lang: en          # UI language: en or ru
+tick: 1s          # frame length
+fade: 8           # silent frames before a line turns grey
+down_after: 2     # silent frames before a replica counts as dead
+slow: 500ms       # calls slower than this are highlighted (0 or absent = never)
+
+nodes:
+  # tier 0 — who comes from outside
+  - { id: clients, kind: external, tier: 0, needs: [web, api] }
+
+  # tier 1 — services. An http probe on /metrics checks liveness and scrapes the counters
+  - id: web
+    kind: service
+    group: shop
+    tier: 1
+    replicas: 2
+    probe: { http: ["web:8080/metrics"] }
+    needs: [api, redis]
+  - id: api
+    kind: service
+    group: shop
+    tier: 1
+    probe: { http: ["api:8080/metrics"] }
+    needs: [pgbouncer, redis, payments]
+  - id: jobs
+    kind: worker
+    group: shop
+    tier: 1
+    probe: { http: ["jobs:8080/metrics"] }
+    needs: [pgbouncer, mail]
+
+  # tier 2 — what the services call directly
+  - { id: pgbouncer, kind: store, group: postgres, tier: 2, probe: { tcp: ["pgbouncer:5432"] }, relay: db }
+  - { id: redis, kind: store, group: cache, tier: 2, slow: 20ms, probe: { tcp: ["redis:6379"] } }
+  # An external node with a probe is checked once per `every` and turns red when it fails
+  - { id: payments, title: payments API, kind: external, tier: 2, slow: 2s, probe: { url: ["https://api.payments.example/"], every: 60s } }
+  - { id: mail, kind: external, tier: 2 }
+
+  # tier 3 — the second line
+  - { id: db, title: postgres, kind: store, group: postgres, tags: [data], tier: 3, probe: { tcp: ["db:5432"] } }
+
+  # Optional: an OpenTelemetry Collector that turns traces into metrics (docs/opentelemetry.md)
+  - { id: otelcol, title: otel collector, kind: service, group: telemetry, tier: 3, optional: true, probe: { http: ["otel-collector:8889/metrics"] } }
+
+calls:
+  # Incoming requests, counted by the service itself.
+  - metric: http_requests_total
+    from: clients
+    skip: { route: "/healthz|/metrics" }
+    fail: { status: "5.." }
+  # Outgoing calls: one counter with the target in a label (docs/integration.md).
+  - metric: dep_calls_total
+    to: $label.dep
+    alias: { postgres: pgbouncer, smtp: mail, stripe: payments }
+    fail: { result: error }
+  # Latency of the same calls, from traces through the collector.
+  - latency: traces_service_graph_request_client_seconds
+    on: [otelcol]
+    from: $label.client
+    to: $label.server
+    alias: { postgres: pgbouncer, smtp: mail, stripe: payments }
