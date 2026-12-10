@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — 2026-12-10
 
 - `-version` flag; the version is printed at startup.
 - Release workflow: a `v*` tag builds and publishes the image for linux/amd64 and linux/arm64.
