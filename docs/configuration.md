@@ -284,7 +284,7 @@ drop the static `note`: after a failover a note would be wrong.
 | `-forget` / `REPLAYMAP_FORGET` | `24h` | silence after which a link disappears from the graph |
 | `-grafana-url` / `REPLAYMAP_GRAFANA_URL` | — | "Grafana ↗" link in the header |
 | `-frame-ancestors` / `REPLAYMAP_FRAME_ANCESTORS` | `'self'` | who may embed the page in an iframe |
-| `-base-path` / `REPLAYMAP_BASE_PATH` | — | path prefix the page is served under (`/replaymap`), for a proxy that passes the prefix on; `/healthz` also stays at the root |
+| `-base-path` / `REPLAYMAP_BASE_PATH` | — | path prefix the page is served under (`/replaymap`), for a proxy that passes the prefix on; `/healthz`, `/readyz` and `/metrics` also stay at the root |
 | `-demo` / `REPLAYMAP_DEMO` | off | made-up traffic instead of polling |
 | `REPLAYMAP_CHART_VERSION` | — | version of the Helm chart, set by the chart; shown in the page header next to the version of replaymap |
 

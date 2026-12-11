@@ -1,0 +1,67 @@
+{{- if .Values.metrics.prometheusRule.enabled }}
+{{- $job := include "replaymap.fullname" . }}
+{{- $sel := printf "job=%q,namespace=%q" $job .Release.Namespace }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "replaymap.fullname" . }}
+  labels:
+    {{- include "replaymap.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: replaymap
+      rules:
+        - alert: ReplaymapDown
+          expr: up{ {{- $sel -}} } == 0 or absent(up{ {{- $sel -}} })
+          for: 5m
+          labels: {{- include "replaymap.alertLabels" (list . "critical") | nindent 12 }}
+          annotations:
+            summary: replaymap is not scraped
+            description: Prometheus cannot read the metrics of replaymap, or the target is gone. The map is probably down.
+        - alert: ReplaymapFramesStalled
+          expr: time() - replaymap_last_frame_timestamp_seconds{ {{- $sel -}} } > 60 + 10 * replaymap_frame_interval_seconds{ {{- $sel -}} }
+          for: 2m
+          labels: {{- include "replaymap.alertLabels" (list . "critical") | nindent 12 }}
+          annotations:
+            summary: replaymap builds no frames
+            description: The process answers but the map does not move and history is not recorded. The pod is not ready; a restart is the first thing to try.
+        - alert: ReplaymapScrapeFailing
+          expr: |-
+            rate(replaymap_scrape_failures_total{ {{- $sel -}} }[10m]) / rate(replaymap_scrapes_total{ {{- $sel -}} }[10m]) > 0.5
+          for: 15m
+          labels: {{- include "replaymap.alertLabels" (list . "warning") | nindent 12 }}
+          annotations:
+            summary: {{ `replaymap cannot read node {{ $labels.node }}` | quote }}
+            description: More than half of the attempts fail. Either the node is down, or its address, credentials or TLS settings in replaymap.yml are wrong — the log of replaymap gives the reason.
+        - alert: ReplaymapPrometheusFailing
+          expr: time() - replaymap_prometheus_last_success_timestamp_seconds{ {{- $sel -}} } > 300
+          for: 5m
+          labels: {{- include "replaymap.alertLabels" (list . "warning") | nindent 12 }}
+          annotations:
+            summary: replaymap gets no answer from the Prometheus API
+            description: Nodes and calls read from Prometheus show as "no data". The log of replaymap gives the reason.
+        - alert: ReplaymapHistoryNotWritten
+          expr: increase(replaymap_history_write_errors_total{ {{- $sel -}} }[10m]) > 0
+          for: 5m
+          labels: {{- include "replaymap.alertLabels" (list . "warning") | nindent 12 }}
+          annotations:
+            summary: replaymap cannot write its history
+            description: The live map works, but this time will be missing from the history. Check the volume — is it full or read-only?
+        - alert: ReplaymapConfigNotApplied
+          expr: replaymap_config_last_reload_successful{ {{- $sel -}} } == 0
+          for: 5m
+          labels: {{- include "replaymap.alertLabels" (list . "warning") | nindent 12 }}
+          annotations:
+            summary: a changed replaymap.yml was not applied
+            description: The file does not parse, the previous config still runs. The log of replaymap names the error; `replaymap -check` shows it before a rollout.
+        - alert: ReplaymapDiscoverLimit
+          expr: increase(replaymap_discover_dropped_total{ {{- $sel -}} }[15m]) > 0
+          for: 15m
+          labels: {{- include "replaymap.alertLabels" (list . "warning") | nindent 12 }}
+          annotations:
+            summary: replaymap has reached the limit of discovered nodes
+            description: New call ends are not added to the map. Usually a label with unbounded values is used as a node name; otherwise raise discover.limit.
+{{- end }}

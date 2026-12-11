@@ -159,6 +159,12 @@ func (c *Collector) promStart(now time.Time) {
 		qctx, cancel := context.WithTimeout(context.Background(), min(every, 10*time.Second))
 		defer cancel()
 		samples, err := c.promQuery(qctx)
+		if err != nil {
+			stats.promErr.Add(1)
+		} else {
+			stats.promOK.Add(1)
+			stats.promLast.Store(time.Now().UnixMilli())
+		}
 		c.promMu.Lock()
 		c.promNew, c.promBusy = &promPoll{samples, err}, false
 		c.promMu.Unlock()

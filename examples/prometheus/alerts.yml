@@ -1,0 +1,55 @@
+# Alerts about replaymap itself, for a Prometheus that scrapes its /metrics. See docs/monitoring.md.
+# `job="replaymap"` is the job name of that scrape — change it to yours. The Helm chart ships the same rules as
+# a PrometheusRule (metrics.prometheusRule.enabled).
+groups:
+  - name: replaymap
+    rules:
+      - alert: ReplaymapDown
+        expr: up{job="replaymap"} == 0 or absent(up{job="replaymap"})
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: replaymap is not scraped
+          description: Prometheus cannot read the metrics of replaymap, or the target is gone. The map is probably down.
+      - alert: ReplaymapFramesStalled
+        expr: time() - replaymap_last_frame_timestamp_seconds{job="replaymap"} > 60 + 10 * replaymap_frame_interval_seconds{job="replaymap"}
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: replaymap builds no frames
+          description: The process answers but the map does not move and history is not recorded. The pod is not ready; a restart is the first thing to try.
+      - alert: ReplaymapScrapeFailing
+        expr: rate(replaymap_scrape_failures_total{job="replaymap"}[10m]) / rate(replaymap_scrapes_total{job="replaymap"}[10m]) > 0.5
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "replaymap cannot read node {{ $labels.node }}"
+          description: More than half of the attempts fail. Either the node is down, or its address, credentials or TLS settings in replaymap.yml are wrong — the log of replaymap gives the reason.
+      - alert: ReplaymapPrometheusFailing
+        expr: time() - replaymap_prometheus_last_success_timestamp_seconds{job="replaymap"} > 300
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: replaymap gets no answer from the Prometheus API
+          description: Nodes and calls read from Prometheus show as "no data". The log of replaymap gives the reason.
+      - alert: ReplaymapHistoryNotWritten
+        expr: increase(replaymap_history_write_errors_total{job="replaymap"}[10m]) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: replaymap cannot write its history
+          description: The live map works, but this time will be missing from the history. Check the volume — is it full or read-only?
+      - alert: ReplaymapConfigNotApplied
+        expr: replaymap_config_last_reload_successful{job="replaymap"} == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: a changed replaymap.yml was not applied
+          description: The file does not parse, the previous config still runs. The log of replaymap names the error; `replaymap -check` shows it before a rollout.
+      - alert: ReplaymapDiscoverLimit
+        expr: increase(replaymap_discover_dropped_total{job="replaymap"}[15m]) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: replaymap has reached the limit of discovered nodes
+          description: New call ends are not added to the map. Usually a label with unbounded values is used as a node name; otherwise raise discover.limit.

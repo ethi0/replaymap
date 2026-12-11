@@ -94,6 +94,24 @@ ingress:
   #  - secretName: replaymap-tls
   #    hosts: [replaymap.example.com]
 
+# replaymap's own metrics are always served on /metrics of the same port. These two objects need the Prometheus
+# Operator (the monitoring.coreos.com API) in the cluster.
+metrics:
+  # Tell the Prometheus Operator to scrape them.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    # Labels your Prometheus selects ServiceMonitors by, e.g. `release: kube-prometheus-stack`.
+    labels: {}
+  # Alerts about replaymap itself: frames have stopped, a node or Prometheus cannot be read, history is not
+  # written, a changed config was not applied. They need the metrics, i.e. serviceMonitor or a scrape of your own.
+  prometheusRule:
+    enabled: false
+    # Labels your Prometheus selects rules by.
+    labels: {}
+    # Added to every alert, e.g. `team: platform`.
+    alertLabels: {}
+
 resources:
   requests:
     cpu: 50m

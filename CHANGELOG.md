@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0 — 2026-12-11
+
+- `/metrics`: replaymap's own metrics — frames, reading of nodes and of the Prometheus API, history on the disk,
+  config reloads, discovered nodes, open pages. Of the map itself: `replaymap_node_up{node}` and the replica counts.
+- `/readyz`: ready while frames are being built. Sources and the disk are not part of it.
+- Ready-made alerts about replaymap itself: `examples/prometheus/alerts.yml`.
+- Chart: the readiness probe uses `/readyz`; optional `ServiceMonitor` and `PrometheusRule`
+  (`metrics.serviceMonitor.enabled`, `metrics.prometheusRule.enabled`).
+
 ## 0.9.0 — 2026-12-11
 
 - The config is re-read without a restart when the file changes (checked every few seconds, at once on `SIGHUP`).

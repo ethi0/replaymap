@@ -74,9 +74,11 @@ spec:
           ports:
             - name: http
               containerPort: 9120
+          # Ready = frames are being built. Sources and the disk are not part of it: the map stays reachable
+          # when they fail, and the alerts of metrics.prometheusRule tell about them.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
           livenessProbe:
             httpGet:

@@ -48,3 +48,12 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- toYaml .Values.config }}
 {{- end }}
 {{- end }}
+
+{{/* Labels of an alert: the severity and what the user adds. Arguments: the root context and the severity. */}}
+{{- define "replaymap.alertLabels" -}}
+{{- $root := index . 0 -}}
+severity: {{ index . 1 }}
+{{- with $root.Values.metrics.prometheusRule.alertLabels }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}

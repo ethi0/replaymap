@@ -34,7 +34,7 @@ Both use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To
 registry the cluster can pull from and set it in `image.repository` and `image.tag` (or in the StatefulSet):
 
 ```bash
-docker build -t registry.example.com/tools/replaymap:0.9.0 . && docker push registry.example.com/tools/replaymap:0.9.0
+docker build -t registry.example.com/tools/replaymap:0.10.0 . && docker push registry.example.com/tools/replaymap:0.10.0
 ```
 
 ## What to prepare in the cluster
@@ -103,6 +103,10 @@ volume replaymap works, but history and known links are lost on restart.
 **Config changes.** replaymap re-reads its config when the file changes, without a restart: edit the ConfigMap (or
 run `helm upgrade`) and wait a minute or two — that is how long Kubernetes takes to refresh the file in the pod.
 Open pages reload themselves. A config that does not parse is reported in the log and the running one stays.
+
+**Monitoring.** replaymap serves its own metrics on `/metrics` and a readiness check on `/readyz`. With the
+Prometheus Operator in the cluster, `metrics.serviceMonitor.enabled` and `metrics.prometheusRule.enabled` of the
+chart add the scrape and the alerts — see [monitoring.md](monitoring.md).
 
 **Traces.** To build the map from traces, run an OpenTelemetry Collector (contrib) in the cluster with the config
 from [`examples/otel/otel-collector.yml`](../examples/otel/otel-collector.yml) and probe its metrics port — see

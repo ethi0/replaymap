@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -1104,5 +1105,124 @@ func TestConfigReload(t *testing.T) {
 	hup <- syscall.SIGHUP
 	if !waitEvent() {
 		t.Fatal("SIGHUP must reload the config")
+	}
+}
+
+// replaymap's own metrics and readiness: ready means frames are being built, and nothing else.
+func TestOwnMetricsAndReadiness(t *testing.T) {
+	old := stats
+	defer func() { stats = old }()
+	stats = &Stats{started: time.Now(), scrapes: map[string]*[2]int64{}}
+
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "x 1") }))
+	defer good.Close()
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "no", 500) }))
+	defer bad.Close()
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+nodes:
+  - { id: app, kind: service, probe: { http: ["%s/metrics"] } }
+  - { id: broken, kind: service, probe: { http: ["%s/metrics"] } }
+  - { id: maybe, kind: service, optional: true, probe: { tcp: ["127.0.0.1:1"] } }
+  - { id: db, kind: external }
+`, strings.TrimPrefix(good.URL, "http://"), strings.TrimPrefix(bad.URL, "http://"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	store, _ := OpenStore(dir, time.Hour, time.Hour)
+	hub := &Hub{subs: map[chan []byte]struct{}{}}
+	view := newView(cfg, "", false)
+	srv := httptest.NewServer(under("/map", routes(view, store, hub, "'self'")))
+	defer srv.Close()
+	get := func(path string) (int, string) {
+		res, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+
+	if code, _ := get("/readyz"); code != 503 {
+		t.Fatalf("before the first frame /readyz must be 503, got %d", code)
+	}
+	if code, _ := get("/healthz"); code != 200 {
+		t.Fatalf("/healthz is about the process only, got %d", code)
+	}
+	c := newCollector(cfg)
+	now := time.Now()
+	nodes, edges := c.Tick(context.Background(), now)
+	stats.frame(cfg, nodes, now, 3*time.Millisecond)
+	store.Append(now, nodes, edges)
+	_, unsub := hub.Subscribe()
+	defer unsub()
+
+	for _, p := range []string{"/readyz", "/map/readyz"} {
+		if code, _ := get(p); code != 200 {
+			t.Fatalf("%s after a frame: %d", p, code)
+		}
+	}
+	_, body := get("/metrics")
+	for _, want := range []string{
+		`replaymap_frames_total 1`,
+		`replaymap_scrapes_total{node="app"} 1`,
+		`replaymap_scrape_failures_total{node="app"} 0`,
+		`replaymap_scrape_failures_total{node="broken"} 1`,
+		`replaymap_scrape_failures_total{node="maybe"} 1`,
+		`replaymap_node_up{node="app"} 1`,
+		`replaymap_node_up{node="broken"} 0`,
+		`replaymap_node_replicas_wanted{node="app"} 1`,
+		`replaymap_nodes 4`,
+		`replaymap_config_last_reload_successful 1`,
+		`replaymap_history_write_errors_total 0`,
+		`replaymap_stream_clients 1`,
+		`replaymap_frame_interval_seconds 1`,
+		"# TYPE replaymap_node_up gauge",
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("/metrics lacks %q", want)
+		}
+	}
+	// A node whose state is not known and one that is not checked are absent rather than "down".
+	for _, not := range []string{`replaymap_node_up{node="maybe"}`, `replaymap_node_up{node="db"}`, "replaymap_prometheus_"} {
+		if strings.Contains(body, not) {
+			t.Errorf("/metrics must not have %q", not)
+		}
+	}
+	if !regexp.MustCompile(`(?m)^replaymap_history_bytes [1-9]`).MatchString(body) {
+		t.Error("the history has a frame, its size must not be zero")
+	}
+	// Every line is either a comment or "name{labels} value".
+	line := regexp.MustCompile(`^[a-z_]+(\{[a-z_]+="[^"]*"\})? [-+0-9.e]+$`)
+	for _, l := range strings.Split(strings.TrimSpace(body), "\n") {
+		if !strings.HasPrefix(l, "# ") && !line.MatchString(l) {
+			t.Errorf("not a metric line: %q", l)
+		}
+	}
+
+	// A config that does not apply, a disk that does not take frames — visible in the metrics, still ready.
+	stats.reloadErr.Add(1)
+	stats.reloadBad.Store(true)
+	stats.writeErrs.Add(1)
+	_, body = get("/metrics")
+	if !strings.Contains(body, "replaymap_config_last_reload_successful 0\n") || !strings.Contains(body, "replaymap_history_write_errors_total 1\n") {
+		t.Error("a failed reload and a failed write must show in the metrics")
+	}
+	if code, _ := get("/readyz"); code != 200 {
+		t.Errorf("a failed reload or write must not make replaymap unready: %d", code)
+	}
+	// The loop stopped: not ready.
+	stats.lastFrame.Store(time.Now().Add(-11 * time.Second).UnixMilli())
+	if code, _ := get("/readyz"); code != 503 {
+		t.Errorf("no frame for 11 s at a 1 s tick must be 503, got %d", code)
+	}
+	if stats.ready(10*time.Second, time.Now()) != true {
+		t.Error("with a 10 s tick 11 s without a frame is still fine")
+	}
+	// After a reload the nodes of the old config are gone from the per-node series.
+	stats.applied(time.Now())
+	if _, body = get("/metrics"); strings.Contains(body, `node="app"`) || !strings.Contains(body, `replaymap_config_reloads_total{result="ok"} 1`) {
+		t.Error("a reload must drop the per-node series and be counted")
 	}
 }

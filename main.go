@@ -108,6 +108,7 @@ func main() {
 	reload := make(chan *Config, 1)
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
+	stats.reloadAt.Store(time.Now().UnixMilli())
 	go watchConfig(ctx, *cfgPath, loaded, 5*time.Second, hup, reload)
 	go run(ctx, cfg, src, store, hub, view, found, source, reload)
 
@@ -192,6 +193,8 @@ func watchConfig(ctx context.Context, path string, last [32]byte, every time.Dur
 		cfg, err := ParseConfig(raw)
 		if err != nil {
 			log.Printf("config %s changed but is not valid, the running one stays: %v", path, err)
+			stats.reloadErr.Add(1)
+			stats.reloadBad.Store(true)
 			continue
 		}
 		select { // only the newest matters
@@ -202,7 +205,8 @@ func watchConfig(ctx context.Context, path string, last [32]byte, every time.Dur
 	}
 }
 
-// under serves h below a path prefix, for a proxy that passes the prefix on. /healthz also stays at the root.
+// under serves h below a path prefix, for a proxy that passes the prefix on. /healthz, /readyz and /metrics
+// also stay at the root.
 func under(base string, h http.Handler) http.Handler {
 	base = "/" + strings.Trim(base, "/")
 	if base == "/" {
@@ -210,7 +214,9 @@ func under(base string, h http.Handler) http.Handler {
 	}
 	mux := http.NewServeMux()
 	mux.Handle(base+"/", http.StripPrefix(base, h))
-	mux.Handle("GET /healthz", h)
+	for _, p := range []string{"/healthz", "/readyz", "/metrics"} { // what probes and Prometheus ask for
+		mux.Handle("GET "+p, h)
+	}
 	mux.Handle("GET /{$}", http.RedirectHandler(base+"/", http.StatusFound))
 	return mux
 }
@@ -232,14 +238,17 @@ func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub, v
 				}
 			}
 			cfg, src = next, source(next)
+			stats.applied(time.Now())
 			t.Reset(time.Duration(cfg.Tick))
 			hub.Event("config", view.swap(cfg))
 			log.Printf("config reloaded: %d nodes, %d rules, frame %s", len(cfg.Nodes), len(cfg.Calls), time.Duration(cfg.Tick))
 		case now := <-t.C:
 			nodes, edges := src.Tick(ctx, now)
+			stats.frame(cfg, nodes, now, time.Since(now))
 			found.step(cfg, view, hub, now)
 			fr, err := store.Append(now, nodes, edges)
 			if err != nil {
+				stats.writeErrs.Add(1)
 				log.Printf("write frame: %v", err) // the live stream works without the disk
 			}
 			if b, err := json.Marshal(fr); err == nil {
@@ -393,6 +402,7 @@ func routes(v *View, store *Store, hub *Hub, ancestors string) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(static))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	selfRoutes(mux, v, store, hub)
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(v.cur.Load().json)

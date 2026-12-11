@@ -6,6 +6,8 @@
 | `GET /api/history?from=&to=&step=` | frames of an interval (unix ms); `step=0` — as written, otherwise merged; at most 3000 frames, the step grows if needed and is returned in `step_ms` |
 | `GET /api/stream` | SSE, frame after frame; starts with an `event: config` carrying the current `version` — a page loaded with another one reloads itself |
 | `GET /healthz` | liveness |
+| `GET /readyz` | readiness: `200` while frames are being built — see [monitoring.md](monitoring.md) |
+| `GET /metrics` | replaymap's own metrics — see [monitoring.md](monitoring.md) |
 
 Frame:
 

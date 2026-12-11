@@ -268,6 +268,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 			ips := []string{host}
 			if net.ParseIP(host) == nil {
 				if ips, err = c.lookup(ctx, host); err != nil {
+					stats.scrape(n.ID, false)
 					return // name does not resolve: no instances
 				}
 			}
@@ -279,6 +280,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 					r := probeResult{node: n, addr: addr, scraped: isHTTP, aux: aux}
 					if isHTTP {
 						body, err := c.get(ctx, n, tg, addr)
+						stats.scrape(n.ID, err == nil)
 						if err != nil {
 							if ctx.Err() == nil { // a timeout of the frame is not worth a line
 								c.warn(n.ID+" "+addr, err.Error())
@@ -288,6 +290,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 						r.samples = parseSamples(body, c.want)
 					} else {
 						conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+						stats.scrape(n.ID, err == nil)
 						if err != nil {
 							return
 						}

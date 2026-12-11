@@ -63,6 +63,7 @@ cd examples/otel && docker compose up --build  # http://localhost:9120
 | [docs/configuration.md](docs/configuration.md) | `replaymap.yml` reference: nodes, probes, rules, Prometheus as the source, authentication; flags and environment variables |
 | [docs/opentelemetry.md](docs/opentelemetry.md) | calls and latency from traces through an OpenTelemetry Collector |
 | [docs/kubernetes.md](docs/kubernetes.md) | running in Kubernetes: the Helm chart, what to prepare in the cluster |
+| [docs/monitoring.md](docs/monitoring.md) | watching replaymap itself: its own metrics, readiness, ready-made alerts |
 | [docs/api.md](docs/api.md) | HTTP API and the frame format; embedding into Grafana |
 
 ## Reading the graph

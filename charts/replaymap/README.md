@@ -62,6 +62,12 @@ What the cluster has to provide — headless Services for replica counts, reacha
 | `ingress.annotations` | `{}` | |
 | `ingress.hosts` | `[]` | host names; replaymap is served from the root of each |
 | `ingress.tls` | `[]` | |
+| `metrics.serviceMonitor.enabled` | `false` | a `ServiceMonitor` for the Prometheus Operator: scrape replaymap's own `/metrics` |
+| `metrics.serviceMonitor.interval` | `30s` | |
+| `metrics.serviceMonitor.labels` | `{}` | labels your Prometheus selects ServiceMonitors by |
+| `metrics.prometheusRule.enabled` | `false` | a `PrometheusRule` with alerts about replaymap itself |
+| `metrics.prometheusRule.labels` | `{}` | labels your Prometheus selects rules by |
+| `metrics.prometheusRule.alertLabels` | `{}` | labels added to every alert |
 | `resources` | 50m / 64Mi requested, 256Mi limit | |
 | `podSecurityContext`, `securityContext` | non-root 65534, read-only root filesystem, no capabilities | |
 | `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `priorityClassName` | empty | |
@@ -74,6 +80,10 @@ What the cluster has to provide — headless Services for replica counts, reacha
 - **Config changes need no restart.** replaymap re-reads the file when it changes; in Kubernetes that is a minute
   or two after the ConfigMap was updated. A config that does not parse is reported in the log and the running one
   stays — check it first with `-check`.
+- **Its own metrics and alerts.** `/metrics` is always served. With the Prometheus Operator, turn on
+  `metrics.serviceMonitor` and `metrics.prometheusRule`; both usually need the label your Prometheus selects by.
+  The pod is ready while frames are being built — a source or a disk that fails raises an alert and does not take
+  the map away. Details: [docs/monitoring.md](https://github.com/ethi0/replaymap/blob/master/docs/monitoring.md).
 - **Under a path.** `basePath: /replaymap` serves the map at `https://host/replaymap/`. The proxy has to pass the
   prefix on; the chart's Ingress does.
 - **The live stream is SSE** and needs response buffering off. For ingress-nginx:

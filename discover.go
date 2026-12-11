@@ -45,6 +45,7 @@ func (c *Config) discover(id string, now time.Time) bool {
 		return false
 	}
 	if len(c.found) >= c.Discover.Limit {
+		stats.dropped.Add(1)
 		if !c.full {
 			c.full = true
 			log.Printf("discover: the limit of %d nodes is reached, new call ends are dropped (is a label unbounded?)", c.Discover.Limit)
