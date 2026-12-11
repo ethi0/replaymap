@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 — 2026-12-11
+
+- Prometheus as the source: the `prometheus` section and `probe.prom` selectors read replicas, calls, gauges and
+  roles from the query API of an existing Prometheus (or Thanos, VictoriaMetrics, Mimir) with one query per poll.
+  Calls of a poll interval are spread evenly over the frames until the next poll.
+- `probe.up_metric`: the series that tells a store behind an exporter is alive (`pg_up`, `redis_up`).
+- Series that belong to no node feed the rules that take both ends from labels — service mesh metrics.
+
 ## 0.3.0 — 2026-12-11
 
 - Metrics behind authentication and TLS: `https://` addresses and named `auth` profiles with a bearer token, basic

@@ -19,6 +19,7 @@ jobs:
       - run: go test ./...
       - run: go run . -config replaymap.example.yml -check
       - run: go run . -config examples/otel/replaymap.yml -check
+      - run: go run . -config examples/prometheus/replaymap.yml -check
   chart:
     runs-on: ubuntu-latest
     steps:

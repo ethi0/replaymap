@@ -50,7 +50,7 @@ cd examples/otel && docker compose up --build  # http://localhost:9120
 | | |
 |---|---|
 | [docs/integration.md](docs/integration.md) | **start here**: what your infrastructure has to provide for replaymap to see it |
-| [docs/configuration.md](docs/configuration.md) | `replaymap.yml` reference: nodes, probes, rules; flags and environment variables |
+| [docs/configuration.md](docs/configuration.md) | `replaymap.yml` reference: nodes, probes, rules, Prometheus as the source, authentication; flags and environment variables |
 | [docs/opentelemetry.md](docs/opentelemetry.md) | calls and latency from traces through an OpenTelemetry Collector |
 | [docs/kubernetes.md](docs/kubernetes.md) | running in Kubernetes: the Helm chart, what to prepare in the cluster |
 | [docs/api.md](docs/api.md) | HTTP API and the frame format; embedding into Grafana |
@@ -88,7 +88,6 @@ so a short outage is not lost. "Detail ±5 min" opens ten minutes around the cur
 
 - **No authentication, no TLS.** Like Prometheus, it is meant for an internal network; put it behind a reverse proxy
   with authentication to expose it.
-- **No Prometheus API source.** replaymap scrapes endpoints directly; it cannot yet query an existing Prometheus.
 - **No per-request chains.** replaymap shows edges ("api called redis 14 times, p95 1.2 ms"), not "this request caused
   that one". That needs a trace store (Tempo, Jaeger).
 - **Topology is written by hand.** A label value that matches no node id is dropped, not turned into a node.

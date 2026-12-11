@@ -1,6 +1,8 @@
 # Preparing an infrastructure for replaymap
 
-replaymap learns everything from two kinds of checks it performs itself, once per frame:
+replaymap can read everything from a Prometheus server you already run — then it needs access to its API only, see
+"Prometheus as the source" in [configuration.md](configuration.md) and skip section 1 below. Otherwise it learns
+everything from two kinds of checks it performs itself, once per frame:
 
 1. **Is the node alive?** An HTTP GET of a metrics endpoint, or a TCP connect to a port.
 2. **Who called whom?** The increase of counters (and histograms) found in the bodies of those metrics endpoints.
@@ -83,8 +85,8 @@ calls:
   - { metric: proxy_requests_total, on: [gateway], from: $label.source, to: $label.destination, fail: { code: "5.." } }
 ```
 
-The endpoint must be scrapable directly. Metrics that exist only inside a Prometheus server (for example service
-mesh sidecar metrics collected by Prometheus) are not reachable yet: replaymap has no Prometheus API source.
+Metrics that exist only inside a Prometheus server (service mesh sidecar metrics, for example) are read through
+its API: add the `prometheus` section and write the same rule without `on:`.
 
 ### 2c. Traces through an OpenTelemetry Collector
 
@@ -97,6 +99,7 @@ for latency — a rule may have only `latency:`.
 
 ## 3. Checklist
 
+- [ ] either replaymap reads from Prometheus (`prometheus` section), or:
 - [ ] every service has a metrics endpoint reachable from replaymap; credentials, if needed, are in an `auth` profile
 - [ ] service names resolve to all instances (headless Services in Kubernetes)
 - [ ] calls are available by one of 2a / 2b / 2c

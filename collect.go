@@ -88,8 +88,8 @@ type replica struct {
 
 // latency is the last latency of an edge; its counter and histogram may arrive in different frames.
 type latency struct {
-	us int64
-	at time.Time
+	us    int64
+	until time.Time // shown while fresh
 }
 
 type Collector struct {
@@ -106,6 +106,18 @@ type Collector struct {
 	tls    clients
 	warner
 
+	// Prometheus source: polled in the background, a frame takes the answer when it is there.
+	promNodes []*Node // nodes with a prom selector, in config order
+	promWant  map[string]bool
+	orphan    *Node // owner of the series no node claims
+	pending   map[[2]string]*spread
+	promOK    time.Time // last successful poll
+	promSync  bool      // tests: poll inside Tick
+	promMu    sync.Mutex
+	promBusy  bool
+	promAsked time.Time
+	promNew   *promPoll
+
 	// Checks of external nodes run in the background; a frame only reads the last results.
 	extClient *http.Client
 	extMu     sync.Mutex
@@ -121,17 +133,33 @@ type extCheck struct {
 }
 
 func NewCollector(cfg *Config) *Collector {
+	c := newCollector(cfg)
+	if cfg.Prometheus != nil {
+		c.promWant = cfg.metrics()
+		for i := range cfg.Nodes {
+			if n := &cfg.Nodes[i]; len(n.Probe.Prom) > 0 {
+				c.promNodes = append(c.promNodes, n)
+				c.promWant[n.upMetric()] = true
+			}
+		}
+	}
+	return c
+}
+
+func newCollector(cfg *Config) *Collector {
 	return &Collector{
-		cfg:    cfg,
-		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second}},
-		lookup: net.DefaultResolver.LookupHost,
-		want:   cfg.metrics(),
-		reps:   map[string]map[string]*replica{},
-		aux:    map[string]map[string]*replica{},
-		gauges: map[string]gaugeVal{},
-		roles:  map[string]roleVal{},
-		alive:  map[string]bool{},
-		lat:    map[[2]string]latency{},
+		orphan:  &Node{},
+		pending: map[[2]string]*spread{},
+		cfg:     cfg,
+		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second}},
+		lookup:  net.DefaultResolver.LookupHost,
+		want:    cfg.metrics(),
+		reps:    map[string]map[string]*replica{},
+		aux:     map[string]map[string]*replica{},
+		gauges:  map[string]gaugeVal{},
+		roles:   map[string]roleVal{},
+		alive:   map[string]bool{},
+		lat:     map[[2]string]latency{},
 		extClient: &http.Client{
 			Timeout:   10 * time.Second,
 			Transport: &http.Transport{MaxIdleConnsPerHost: 1, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 8 * time.Second},
@@ -290,6 +318,105 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 	hist := map[[2]string]buckets{}
 	seenGauge := map[string]float64{}
 	seenRole := map[string]string{}
+	c.ingest(ok, now, acc, hist, seenGauge, seenRole)
+	fresh := time.Duration(c.cfg.Fade) * tick
+	c.keepLatency(hist, now.Add(fresh))
+	if c.cfg.Prometheus != nil {
+		c.promStart(now)
+		if res, ok := c.promTake(now); ok {
+			pacc, phist := map[[2]string]*Edge{}, map[[2]string]buckets{}
+			c.ingest(res, now, pacc, phist, seenGauge, seenRole)
+			c.promSpread(pacc)
+			c.keepLatency(phist, now.Add(fresh+time.Duration(c.cfg.Prometheus.Every)))
+		}
+		c.promRelease(acc)
+	}
+
+	// One slow scrape is not an outage: a replica stays alive for down_after frames.
+	// What comes from Prometheus stays for a poll interval and a half.
+	grace := time.Duration(c.cfg.DownAfter-1)*tick + tick/2
+	promHold, forgetAfter := time.Duration(0), time.Minute
+	if p := c.cfg.Prometheus; p != nil {
+		promHold = time.Duration(p.Every)*3/2 + tick
+		forgetAfter = max(forgetAfter, 4*time.Duration(p.Every))
+	}
+	hold := func(n *Node) time.Duration {
+		if len(n.Probe.Prom) > 0 {
+			return promHold
+		}
+		return grace
+	}
+	for id, v := range seenGauge {
+		c.gauges[id] = gaugeVal{roundGauge(v), now}
+	}
+	for id, text := range seenRole {
+		c.roles[id] = roleVal{text, now}
+	}
+	nodes := map[string]NodeState{}
+	for i := range c.cfg.Nodes {
+		n := &c.cfg.Nodes[i]
+		if n.Kind == "external" {
+			if n.probed() {
+				nodes[n.ID] = c.external(n, now)
+			}
+			continue
+		}
+		st := NodeState{Want: n.Replicas, Unknown: n.Optional && !c.alive[n.ID]}
+		if n.promLive() && now.Sub(c.promOK) > promHold {
+			st.Unknown = true // Prometheus does not answer: the state is not known, which is not "offline"
+		}
+		for addr, rep := range c.reps[n.ID] {
+			switch age := now.Sub(rep.lastOK); {
+			case n.promLive():
+				// Alive = reported up by the last poll that succeeded.
+				if !st.Unknown && !rep.lastOK.Before(c.promOK) {
+					st.Up++
+				} else if age > forgetAfter {
+					delete(c.reps[n.ID], addr)
+				}
+			case age <= hold(n):
+				st.Up++
+			case age > forgetAfter:
+				delete(c.reps[n.ID], addr) // an old IP address will not come back
+			}
+		}
+		if g, ok := c.gauges[n.ID]; ok && now.Sub(g.at) <= hold(n) {
+			st.Has, st.Val = true, g.v
+		}
+		if ro, ok := c.roles[n.ID]; ok && now.Sub(ro.at) <= hold(n) {
+			st.Role = ro.text
+		}
+		for addr, rep := range c.aux[n.ID] {
+			if now.Sub(rep.lastOK) > forgetAfter {
+				delete(c.aux[n.ID], addr)
+			}
+		}
+		nodes[n.ID] = st
+	}
+	for addr, rep := range c.aux[""] {
+		if now.Sub(rep.lastOK) > forgetAfter {
+			delete(c.aux[""], addr)
+		}
+	}
+	edges := c.cfg.finish(acc)
+	// Latency is attached only while it is fresh.
+	for i := range edges {
+		k := [2]string{edges[i].From, edges[i].To}
+		if l, ok := c.lat[k]; ok && !now.After(l.until) {
+			edges[i].US = l.us
+		}
+	}
+	for k, l := range c.lat {
+		if now.After(l.until) {
+			delete(c.lat, k)
+		}
+	}
+	return nodes, edges
+}
+
+// ingest takes the answers of one round of probes: marks replicas alive and turns the increase of their
+// counters into calls.
+func (c *Collector) ingest(ok []probeResult, now time.Time, acc map[[2]string]*Edge, hist map[[2]string]buckets, seenGauge map[string]float64, seenRole map[string]string) {
 	for _, r := range ok {
 		byNode := c.reps
 		if r.aux {
@@ -338,66 +465,14 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 		}
 		rep.series, rep.primed = cur, true
 	}
+}
+
+func (c *Collector) keepLatency(hist map[[2]string]buckets, until time.Time) {
 	for k, b := range hist {
 		if us := quantileUS(b, 0.95); us > 0 {
-			c.lat[k] = latency{us, now}
+			c.lat[k] = latency{us, until}
 		}
 	}
-
-	// One slow scrape is not an outage: a replica stays alive for down_after frames.
-	grace := time.Duration(c.cfg.DownAfter-1)*tick + tick/2
-	for id, v := range seenGauge {
-		c.gauges[id] = gaugeVal{roundGauge(v), now}
-	}
-	for id, text := range seenRole {
-		c.roles[id] = roleVal{text, now}
-	}
-	nodes := map[string]NodeState{}
-	for i := range c.cfg.Nodes {
-		n := &c.cfg.Nodes[i]
-		if n.Kind == "external" {
-			if n.probed() {
-				nodes[n.ID] = c.external(n, now)
-			}
-			continue
-		}
-		st := NodeState{Want: n.Replicas, Unknown: n.Optional && !c.alive[n.ID]}
-		for addr, rep := range c.reps[n.ID] {
-			switch age := now.Sub(rep.lastOK); {
-			case age <= grace:
-				st.Up++
-			case age > time.Minute:
-				delete(c.reps[n.ID], addr) // an old IP address will not come back
-			}
-		}
-		if g, ok := c.gauges[n.ID]; ok && now.Sub(g.at) <= grace {
-			st.Has, st.Val = true, g.v
-		}
-		if ro, ok := c.roles[n.ID]; ok && now.Sub(ro.at) <= grace {
-			st.Role = ro.text
-		}
-		for addr, rep := range c.aux[n.ID] {
-			if now.Sub(rep.lastOK) > time.Minute {
-				delete(c.aux[n.ID], addr)
-			}
-		}
-		nodes[n.ID] = st
-	}
-	edges := c.cfg.finish(acc)
-	// Latency is attached only while it is fresh.
-	fresh := time.Duration(c.cfg.Fade) * tick
-	for i := range edges {
-		k := [2]string{edges[i].From, edges[i].To}
-		if l, ok := c.lat[k]; ok && now.Sub(l.at) <= fresh {
-			edges[i].US = l.us
-		}
-	}
-	for k, l := range c.lat {
-		if now.Sub(l.at) > fresh {
-			delete(c.lat, k)
-		}
-	}
-	return nodes, edges
 }
 
 // get fetches the metrics of one replica: addr is its ip:port, the name stays in Host and in the TLS check.

@@ -718,3 +718,137 @@ func TestAuthConfig(t *testing.T) {
 		t.Fatalf("parseTarget: %+v, %v", tg, err)
 	}
 }
+
+// Prometheus as the source: one query per poll, calls spread over the frames until the next poll,
+// replicas from "up", and "no data" rather than "offline" when Prometheus stops answering.
+func TestPrometheusSource(t *testing.T) {
+	var vec atomic.Value
+	var fail atomic.Bool
+	var queries atomic.Int32
+	prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		r.ParseForm()
+		q := r.Form.Get("query")
+		if r.URL.Path != "/api/v1/query" || !strings.Contains(q, `namespace="shop"`) || !strings.Contains(q, "dep_total") || !strings.Contains(q, "up") {
+			t.Errorf("unexpected query: %s %s", r.URL.Path, q)
+		}
+		queries.Add(1)
+		var res []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(vec.Load().(string)), "\n") {
+			for _, s := range parseSamples([]byte(line), map[string]bool{"up": true, "dep_total": true, "mesh_total": true, "pg_up": true, "lag": true}) {
+				m := map[string]string{"__name__": s.name}
+				for k, v := range s.labels {
+					m[k] = v
+				}
+				res = append(res, map[string]any{"metric": m, "value": []any{1.0, fmt.Sprint(s.value)}})
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": res}})
+	}))
+	defer prom.Close()
+
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+prometheus: { url: %q, every: 5s, selector: 'namespace="shop"' }
+nodes:
+  - { id: mobile, kind: external }
+  - { id: api, kind: service, replicas: 2, probe: { prom: { job: api } } }
+  - { id: db, kind: store, probe: { prom: { job: "pg-exporter" }, up_metric: pg_up } }
+calls:
+  - { metric: dep_total, to: $label.dep, fail: { result: error } }
+  - { metric: mesh_total, from: $label.src, to: $label.dst }
+gauges:
+  - { metric: lag, on: [db], unit: s }
+`, prom.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(cfg)
+	c.promSync = true
+	now := time.Unix(1_800_000_000, 0)
+	tick := func() (map[string]NodeState, map[string]Edge) {
+		now = now.Add(time.Second)
+		nodes, edges := c.Tick(context.Background(), now)
+		m := map[string]Edge{}
+		for _, e := range edges {
+			m[e.From+">"+e.To] = e
+		}
+		return nodes, m
+	}
+
+	vec.Store(`up{job="api",instance="a"} 1
+up{job="api",instance="b"} 1
+up{job="pg-exporter",instance="x"} 1
+pg_up{job="pg-exporter",instance="x"} 1
+lag{job="pg-exporter",instance="x"} 3
+dep_total{job="api",instance="a",dep="db",result="ok"} 100
+mesh_total{job="mesh",instance="m",src="mobile",dst="api"} 50`)
+	nodes, edges := tick()
+	if nodes["api"] != (NodeState{Up: 2, Want: 2}) || nodes["db"].Up != 1 || !nodes["db"].Has || nodes["db"].Val != 3 {
+		t.Fatalf("states after the first poll: %+v", nodes)
+	}
+	if len(edges) != 0 {
+		t.Fatalf("the first poll only remembers the counters: %+v", edges)
+	}
+	for i := 0; i < 4; i++ {
+		if nodes, edges = tick(); len(edges) != 0 || nodes["api"].Up != 2 || !nodes["db"].Has {
+			t.Fatalf("between polls the state holds and nothing is called: %+v %+v", nodes, edges)
+		}
+	}
+	if queries.Load() != 1 {
+		t.Fatalf("one poll per interval, got %d", queries.Load())
+	}
+
+	// Second poll: 10 calls and 5 failures over the interval, replica b and the database are down.
+	vec.Store(`up{job="api",instance="a"} 1
+up{job="api",instance="b"} 0
+up{job="pg-exporter",instance="x"} 1
+pg_up{job="pg-exporter",instance="x"} 0
+dep_total{job="api",instance="a",dep="db",result="ok"} 110
+dep_total{job="api",instance="a",dep="db",result="error"} 5
+mesh_total{job="mesh",instance="m",src="mobile",dst="api"} 57`)
+	var ok, bad, mesh int64
+	for i := 0; i < 5; i++ {
+		nodes, edges = tick()
+		if e := edges["api>db"]; e.OK != 2 || e.Fail != 1 {
+			t.Fatalf("frame %d: calls must be spread evenly: %+v", i, edges)
+		}
+		ok, bad, mesh = ok+edges["api>db"].OK, bad+edges["api>db"].Fail, mesh+edges["mobile>api"].OK
+		if nodes["api"].Up != 1 || nodes["db"].Up != 0 || nodes["db"].Unknown {
+			t.Fatalf("frame %d: api 1/2, db offline by pg_up: %+v", i, nodes)
+		}
+		if i < 4 {
+			vec.Store(vec.Load()) // the next poll comes after the fifth frame
+		}
+	}
+	if ok != 10 || bad != 5 || mesh != 7 {
+		t.Fatalf("spread totals: ok %d, fail %d, mesh %d", ok, bad, mesh)
+	}
+
+	// Prometheus stops answering: after a poll interval and a half the nodes it decides have no data.
+	fail.Store(true)
+	for i := 0; i < 12; i++ {
+		nodes, _ = tick()
+	}
+	if !nodes["api"].Unknown || !nodes["db"].Unknown {
+		t.Fatalf("without Prometheus the state is unknown, not offline: %+v", nodes)
+	}
+}
+
+func TestPrometheusConfig(t *testing.T) {
+	for name, y := range map[string]string{
+		"prom without source": "nodes:\n  - { id: a, kind: service, probe: { prom: { job: a } } }",
+		"bad url":             "prometheus: { url: prometheus:9090 }",
+		"mixed with http":     "prometheus: { url: 'http://p:9090' }\nnodes:\n  - { id: a, kind: service, probe: { prom: { job: a }, http: ['a:1/m'] } }",
+		"external":            "prometheus: { url: 'http://p:9090' }\nnodes:\n  - { id: a, kind: external, probe: { prom: { job: a } } }",
+		"up_metric alone":     "prometheus: { url: 'http://p:9090' }\nnodes:\n  - { id: a, kind: store, probe: { tcp: ['a:1'], up_metric: pg_up } }",
+		"interval too short":  "prometheus: { url: 'http://p:9090', every: 100ms }",
+		"braces in selector":  "prometheus: { url: 'http://p:9090', selector: '{a=\"b\"}' }",
+	} {
+		if _, err := ParseConfig([]byte(y)); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}

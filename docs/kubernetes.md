@@ -34,10 +34,15 @@ Both use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To
 registry the cluster can pull from and set it in `image.repository` and `image.tag` (or in the StatefulSet):
 
 ```bash
-docker build -t registry.example.com/tools/replaymap:0.3.0 . && docker push registry.example.com/tools/replaymap:0.3.0
+docker build -t registry.example.com/tools/replaymap:0.4.0 . && docker push registry.example.com/tools/replaymap:0.4.0
 ```
 
 ## What to prepare in the cluster
+
+With a Prometheus in the cluster the shortest way is to read from it: add the `prometheus` section
+([configuration.md](configuration.md)) and select targets by labels — no headless Services and no open metrics
+ports are needed, only access to the Prometheus API. The rest of this section is about scraping the services
+directly, which gives exact numbers every second.
 
 **Headless Services for replica counts.** replaymap counts replicas by resolving a DNS name to IPs. A regular Service
 resolves to one cluster IP, so the node would always show `1/1` and only one pod (a random one per connection)

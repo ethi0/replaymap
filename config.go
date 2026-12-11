@@ -13,17 +13,18 @@ import (
 
 // Config is the topology plus the rules that turn Prometheus counters into calls.
 type Config struct {
-	Title     string           `yaml:"title"`      // page header text
-	Lang      string           `yaml:"lang"`       // UI language: en (default) or ru
-	Tick      Duration         `yaml:"tick"`       // frame length
-	Fade      int              `yaml:"fade"`       // silent frames before a line turns grey
-	DownAfter int              `yaml:"down_after"` // silent frames before a replica counts as dead
-	Slow      Duration         `yaml:"slow"`       // latency that highlights an edge; 0 = never
-	Nodes     []Node           `yaml:"nodes"`
-	Calls     []Rule           `yaml:"calls"`
-	Gauges    []Gauge          `yaml:"gauges"`
-	Roles     []Role           `yaml:"roles"`
-	Auth      map[string]*Auth `yaml:"auth"` // credentials and TLS for fetching metrics, by name
+	Title      string           `yaml:"title"`      // page header text
+	Lang       string           `yaml:"lang"`       // UI language: en (default) or ru
+	Tick       Duration         `yaml:"tick"`       // frame length
+	Fade       int              `yaml:"fade"`       // silent frames before a line turns grey
+	DownAfter  int              `yaml:"down_after"` // silent frames before a replica counts as dead
+	Slow       Duration         `yaml:"slow"`       // latency that highlights an edge; 0 = never
+	Nodes      []Node           `yaml:"nodes"`
+	Calls      []Rule           `yaml:"calls"`
+	Gauges     []Gauge          `yaml:"gauges"`
+	Roles      []Role           `yaml:"roles"`
+	Auth       map[string]*Auth `yaml:"auth"` // credentials and TLS for fetching metrics, by name
+	Prometheus *PromSource      `yaml:"prometheus"`
 
 	byID map[string]*Node
 }
@@ -54,15 +55,32 @@ type Probe struct {
 	HTTP   []string `yaml:"http"`
 	TCP    []string `yaml:"tcp"`
 	Scrape []string `yaml:"scrape"`
-	Auth   string   `yaml:"auth"`  // profile from the auth section; "none" turns the default profile off
-	URL    []string `yaml:"url"`   // external nodes only: full http(s) URLs
-	Every  Duration `yaml:"every"` // external nodes only: check interval; defaults to 60s
+	Auth   string   `yaml:"auth"` // profile from the auth section; "none" turns the default profile off
+
+	// Prom selects the node's targets in Prometheus by labels (regex, whole value): their series are the node's
+	// metrics and, unless the node has a tcp probe, the targets that are up are its replicas.
+	Prom     map[string]string `yaml:"prom"`
+	UpMetric string            `yaml:"up_metric"` // series that tells a target is alive (non-zero); defaults to "up"
+
+	prom  map[string]*regexp.Regexp
+	URL   []string `yaml:"url"`   // external nodes only: full http(s) URLs
+	Every Duration `yaml:"every"` // external nodes only: check interval; defaults to 60s
 }
 
 // probed reports whether an external node has reachability checks.
 func (n *Node) probed() bool { return n.Kind == "external" && len(n.Probe.URL)+len(n.Probe.TCP) > 0 }
 
-func (p Probe) scraped() bool { return len(p.HTTP)+len(p.Scrape) > 0 }
+func (p Probe) scraped() bool { return len(p.HTTP)+len(p.Scrape)+len(p.Prom) > 0 }
+
+// promLive reports whether Prometheus decides if the node is alive.
+func (n *Node) promLive() bool { return len(n.Probe.Prom) > 0 && len(n.Probe.TCP) == 0 }
+
+func (n *Node) upMetric() string {
+	if n.Probe.UpMetric != "" {
+		return n.Probe.UpMetric
+	}
+	return "up"
+}
 
 // Gauge shows one current value on a node (replication lag, queue length); the highest matching series wins.
 type Gauge struct {
@@ -154,6 +172,11 @@ func ParseConfig(raw []byte) (*Config, error) {
 			return nil, fmt.Errorf("auth %q: %w", name, err)
 		}
 	}
+	if c.Prometheus != nil {
+		if err := c.Prometheus.validate(c); err != nil {
+			return nil, fmt.Errorf("prometheus: %w", err)
+		}
+	}
 	c.byID = map[string]*Node{}
 	for i := range c.Nodes {
 		n := &c.Nodes[i]
@@ -181,15 +204,15 @@ func ParseConfig(raw []byte) (*Config, error) {
 		}
 		switch n.Kind {
 		case "service", "worker", "store":
-			if len(n.Probe.HTTP)+len(n.Probe.TCP) == 0 {
-				return nil, fmt.Errorf("node %q: needs a probe (http or tcp); otherwise use kind: external", n.ID)
+			if len(n.Probe.HTTP)+len(n.Probe.TCP)+len(n.Probe.Prom) == 0 {
+				return nil, fmt.Errorf("node %q: needs a probe (http, tcp or prom); otherwise use kind: external", n.ID)
 			}
 			if len(n.Probe.URL) != 0 || n.Probe.Every != 0 {
 				return nil, fmt.Errorf("node %q: probe.url and probe.every are for external nodes", n.ID)
 			}
 		case "external":
-			if len(n.Probe.HTTP)+len(n.Probe.Scrape) != 0 {
-				return nil, fmt.Errorf("node %q: an external node takes probe.url or probe.tcp, not http or scrape", n.ID)
+			if len(n.Probe.HTTP)+len(n.Probe.Scrape)+len(n.Probe.Prom) != 0 {
+				return nil, fmt.Errorf("node %q: an external node takes probe.url or probe.tcp, not http, scrape or prom", n.ID)
 			}
 			for _, raw := range n.Probe.URL {
 				if u, err := url.Parse(raw); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -221,11 +244,25 @@ func ParseConfig(raw []byte) (*Config, error) {
 				return nil, fmt.Errorf("node %q: tcp address %q: expected host:port", n.ID, addr)
 			}
 		}
+		if len(n.Probe.Prom) > 0 {
+			if c.Prometheus == nil {
+				return nil, fmt.Errorf("node %q: probe.prom needs the prometheus section", n.ID)
+			}
+			if len(n.Probe.HTTP)+len(n.Probe.Scrape) != 0 {
+				return nil, fmt.Errorf("node %q: probe.prom cannot be mixed with http or scrape addresses", n.ID)
+			}
+			var err error
+			if n.Probe.prom, err = compileAll(n.Probe.Prom); err != nil {
+				return nil, fmt.Errorf("node %q: probe.prom: %w", n.ID, err)
+			}
+		} else if n.Probe.UpMetric != "" {
+			return nil, fmt.Errorf("node %q: probe.up_metric needs probe.prom", n.ID)
+		}
 		if a := n.Probe.Auth; a != "" && a != "none" {
 			if c.Auth[a] == nil {
 				return nil, fmt.Errorf("node %q: probe.auth refers to unknown profile %q", n.ID, a)
 			}
-			if !n.Probe.scraped() {
+			if len(n.Probe.HTTP)+len(n.Probe.Scrape) == 0 {
 				return nil, fmt.Errorf("node %q: probe.auth needs an http or scrape address", n.ID)
 			}
 		}
@@ -285,7 +322,7 @@ func ParseConfig(raw []byte) (*Config, error) {
 			r.on = map[string]bool{}
 			for _, id := range r.On {
 				if n := c.byID[id]; n == nil || !n.Probe.scraped() {
-					return nil, fmt.Errorf("calls %s: on %q — no such node with an http probe or a scrape address", r.name(), id)
+					return nil, fmt.Errorf("calls %s: on %q — no such node with an http probe, a scrape address or a prom selector", r.name(), id)
 				}
 				r.on[id] = true
 			}
@@ -314,7 +351,7 @@ func ParseConfig(raw []byte) (*Config, error) {
 		for _, id := range g.On {
 			n := c.byID[id]
 			if n == nil || !n.Probe.scraped() {
-				return nil, fmt.Errorf("gauges %s: on %q — no such node with an http probe or a scrape address", g.Metric, id)
+				return nil, fmt.Errorf("gauges %s: on %q — no such node with an http probe, a scrape address or a prom selector", g.Metric, id)
 			}
 			if n.gauge != nil {
 				return nil, fmt.Errorf("gauges %s: node %q already has a gauge (%s)", g.Metric, id, n.gauge.Metric)
@@ -334,7 +371,7 @@ func ParseConfig(raw []byte) (*Config, error) {
 		for _, id := range r.On {
 			n := c.byID[id]
 			if n == nil || !n.Probe.scraped() {
-				return nil, fmt.Errorf("roles %s: on %q — no such node with an http probe or a scrape address", r.Metric, id)
+				return nil, fmt.Errorf("roles %s: on %q — no such node with an http probe, a scrape address or a prom selector", r.Metric, id)
 			}
 			if n.role != nil {
 				return nil, fmt.Errorf("roles %s: node %q already has a role (%s)", r.Metric, id, n.role.Metric)

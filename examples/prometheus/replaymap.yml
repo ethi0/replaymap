@@ -1,0 +1,25 @@
+# A map built from an existing Prometheus: replaymap asks its API and opens no connection to the services.
+# docs/configuration.md, "Prometheus as the source".
+title: shop
+prometheus:
+  url: http://prometheus.monitoring.svc:9090
+  every: 30s                      # the scrape interval of that Prometheus
+
+nodes:
+  - { id: clients, kind: external, tier: 0, needs: [api] }
+  # targets of the job "api" are the replicas; their series are the node's metrics
+  - { id: api, kind: service, tier: 1, replicas: 3, probe: { prom: { job: api } }, needs: [postgres, redis] }
+  - { id: orders, kind: service, tier: 1, probe: { prom: { job: orders, namespace: shop } }, needs: [postgres] }
+  # a database is alive when its exporter says so, not when the exporter itself answers
+  - { id: postgres, kind: store, tier: 2, probe: { prom: { job: postgres-exporter }, up_metric: pg_up } }
+  - { id: redis, kind: store, tier: 2, probe: { prom: { job: redis-exporter }, up_metric: redis_up } }
+
+calls:
+  - { metric: http_requests_total, from: clients, skip: { route: "/healthz|/metrics" }, fail: { status: "5.." } }
+  - { metric: dep_calls_total, to: $label.dep, fail: { result: error } }
+  # mesh metrics carry both ends in labels and belong to no node
+  - metric: istio_requests_total
+    from: $label.source_workload
+    to: $label.destination_workload
+    match: { reporter: source }
+    fail: { response_code: "5.." }

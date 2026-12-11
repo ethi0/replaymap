@@ -29,6 +29,8 @@ nodes:
       http: ["orders:8080/metrics"]   # liveness check + reading of counters
       tcp:  ["orders-db:5432"]        # only checks that the port accepts connections
       scrape: ["orders-db-exporter:9187/metrics"]   # metrics only: says nothing about the node being alive
+      auth: mesh                      # credentials for http and scrape, see "Authentication and TLS"
+      prom: { job: orders }           # take the node from Prometheus instead, see "Prometheus as the source"
     needs: [orders-db, redis]         # declared dependencies: dashed until the first call
     relay: orders-db                  # whatever reaches this node is drawn onwards (pgbouncer → postgres)
 ```
@@ -100,6 +102,52 @@ nodes:
 - `bearer_token_file` and `basic_auth` are mutually exclusive.
 - A refused request (`HTTP 401`, a certificate error) looks like a dead replica on the map; the reason is in
   replaymap's log, once per address and again when it changes.
+
+### Prometheus as the source: `prometheus`
+
+Instead of scraping the services itself, replaymap can read the same series from a Prometheus server that already
+collects them (or anything with the Prometheus query API: Thanos, VictoriaMetrics, Mimir). It then needs network
+access to that server only. A full example: [`examples/prometheus/replaymap.yml`](../examples/prometheus/replaymap.yml).
+
+```yaml
+prometheus:
+  url: http://prometheus.monitoring.svc:9090
+  every: 30s                    # how often to ask; set it to the scrape interval of the server (default 15s)
+  auth: default                 # a profile from the auth section, when the API needs credentials or TLS settings
+  selector: 'namespace="shop"'  # extra label matchers added to every query
+
+nodes:
+  - id: api
+    kind: service
+    replicas: 3
+    probe:
+      prom: { job: api }        # labels that select the node's targets (regex on the whole value)
+  - id: postgres
+    kind: store
+    probe:
+      prom: { job: postgres-exporter }
+      up_metric: pg_up          # the series that says "alive" (non-zero); defaults to up
+```
+
+- **Replicas.** Every target selected by `probe.prom` is one replica (by its `instance` label); it is up when its
+  `up` series is 1. For a store behind an exporter `up` only says that the exporter answers — name the exporter's
+  own series in `up_metric` (`pg_up`, `redis_up`, `mysql_up`).
+- **Metrics.** The series of those targets are the node's metrics: `$self` in a rule is the node, `on:`, `gauges`
+  and `roles` work as with a scraped node. A series is given to the first node whose selector matches it, so
+  selectors should not overlap.
+- **Series that belong to no node** are still used by rules that take both ends from labels and have no `on:` —
+  this is how service mesh metrics are read (`from: $label.source_workload, to: $label.destination_workload`).
+- **Mixing.** `probe.prom` together with `probe.tcp`: the TCP check decides whether the node is alive, Prometheus
+  only supplies its series. `probe.prom` cannot be combined with `http` or `scrape` on one node; different nodes
+  may use different sources.
+- **One query per poll** asks for the current value of every series named in the rules, whatever the number of
+  nodes. Narrow it with `selector` on a large server.
+- **Time resolution.** Prometheus learns new values once per scrape, so the calls of one poll interval are known
+  only at its end. replaymap spreads them evenly over the frames until the next poll: the map is one interval
+  behind and shows the average pace of the interval, not second-by-second bursts. Latency is the p95 of the
+  interval. With `every` shorter than the scrape interval lines blink; with a longer one the delay grows.
+- **When Prometheus does not answer**, the nodes it decides show "no data" rather than "offline" after one and a
+  half intervals; the reason is in replaymap's log.
 
 ### Rules: `calls`
 
