@@ -30,6 +30,7 @@ h2 { font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: u
 header label { color: var(--muted); font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
 header a { color: var(--store); text-decoration: none; }
 header a:hover { text-decoration: underline; }
+header .ver { color: var(--muted); font: 11px var(--mono); white-space: nowrap; }
 .mode { font: 500 12px var(--mono); padding: 3px 9px; border-radius: 3px; border: 1px solid var(--line); color: var(--muted); font-variant-numeric: tabular-nums; }
 .mode.live { color: var(--ok); border-color: var(--ok); }
 .mode.lost { color: var(--fail); border-color: var(--fail); }

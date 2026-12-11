@@ -282,6 +282,7 @@ drop the static `note`: after a failover a note would be wrong.
 | `-grafana-url` / `REPLAYMAP_GRAFANA_URL` | — | "Grafana ↗" link in the header |
 | `-frame-ancestors` / `REPLAYMAP_FRAME_ANCESTORS` | `'self'` | who may embed the page in an iframe |
 | `-demo` / `REPLAYMAP_DEMO` | off | made-up traffic instead of polling |
+| `REPLAYMAP_CHART_VERSION` | — | version of the Helm chart, set by the chart; shown in the page header next to the version of replaymap |
 
 Page parameters: `?embed=1` — graph and scrubber only, `?theme=dark|light`, `?lang=en|ru`.
 

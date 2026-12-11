@@ -67,10 +67,13 @@ spec:
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- with .Values.extraEnv }}
           env:
+            # Shown in the page header next to the version of replaymap itself.
+            - name: REPLAYMAP_CHART_VERSION
+              value: {{ .Chart.Version | quote }}
+            {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 9120

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 — 2026-12-11
+
+- The page header shows the version of replaymap and, when installed with the Helm chart, the version of the chart.
+
 ## 0.6.0 — 2026-12-11
 
 - A link into a node that is down is drawn as a red dotted line when no calls are measured on it. Before, a link

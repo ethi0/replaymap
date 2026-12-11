@@ -1010,3 +1010,13 @@ up{job="kubelet",instance="k"} 1
 		t.Fatalf("api without targets: %+v", api)
 	}
 }
+
+// The page config carries the versions shown in the header.
+func TestVersionsInPageConfig(t *testing.T) {
+	t.Setenv("REPLAYMAP_CHART_VERSION", "1.2.3")
+	cfg, _ := ParseConfig([]byte("nodes:\n  - { id: a, kind: external }"))
+	var got struct{ App, Chart string }
+	if err := json.Unmarshal(newView(cfg, "", false).cur.Load().json, &got); err != nil || got.App != buildVersion() || got.Chart != "1.2.3" {
+		t.Fatalf("versions: %+v, %v", got, err)
+	}
+}

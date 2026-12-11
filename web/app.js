@@ -514,6 +514,10 @@ async function start() {
   document.title = title;
   $('#title').textContent = title;
   cfg.nodes.forEach(n => { byId[n.id] = n; });
+  // Versions in the corner: replaymap itself and, when installed with the Helm chart, the chart.
+  const ver = v => (/^\d/.test(v) ? 'v' : '') + v;
+  $('#ver').textContent = [cfg.app ? ver(cfg.app) : '', cfg.chart ? t('chart') + ' ' + cfg.chart : ''].filter(Boolean).join(' · ');
+  $('#ver').title = 'replaymap ' + (cfg.app || '');
   if (cfg.grafana_url) { $('#grafana').href = cfg.grafana_url; $('#grafana').hidden = false; }
   buildGraph();
 

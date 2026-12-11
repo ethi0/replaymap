@@ -3,7 +3,7 @@
 // To add a language, copy the `en` block; a missing key falls back to English.
 const I18N = {
   en: {
-    callmap: 'call map', window: 'window', until: 'until',
+    callmap: 'call map', chart: 'chart', window: 'window', until: 'until',
     live: 'live', m15: '15 min', h1: '1 h', h6: '6 h', h24: '24 h', d7: '7 days',
     graphAria: 'Graph of services and stores', frameAria: 'Frame', speedAria: 'Speed',
     lgOk: 'service call', lgStore: 'store access', lgFail: 'failure (stays until a successful call)',
@@ -23,7 +23,7 @@ const I18N = {
     loading: 'loading…', historyFailed: 'failed to load history', error: 'error: {0}',
   },
   ru: {
-    callmap: 'карта вызовов', window: 'окно', until: 'до',
+    callmap: 'карта вызовов', chart: 'чарт', window: 'окно', until: 'до',
     live: 'вживую', m15: '15 мин', h1: '1 ч', h6: '6 ч', h24: '24 ч', d7: '7 суток',
     graphAria: 'Граф сервисов и хранилищ', frameAria: 'Кадр', speedAria: 'Скорость',
     lgOk: 'вызов сервиса', lgStore: 'обращение к хранилищу', lgFail: 'отказ (держится до успешного вызова)',

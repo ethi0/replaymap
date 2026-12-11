@@ -214,6 +214,8 @@ type View struct {
 	cfg     *Config
 	grafana string
 	demo    bool
+	app     string // version of replaymap, shown in the page header
+	chart   string // version of the Helm chart it was installed with, when the chart says so
 	static  fs.FS
 	files   []byte // hash of the UI files
 	cur     atomic.Pointer[viewData]
@@ -225,7 +227,7 @@ type viewData struct {
 }
 
 func newView(cfg *Config, grafana string, demo bool) *View {
-	v := &View{cfg: cfg, grafana: grafana, demo: demo}
+	v := &View{cfg: cfg, grafana: grafana, demo: demo, app: buildVersion(), chart: os.Getenv("REPLAYMAP_CHART_VERSION")}
 	v.static, _ = fs.Sub(webFS, "web")
 	sum := sha256.New()
 	fs.WalkDir(v.static, ".", func(p string, d fs.DirEntry, err error) error {
@@ -272,9 +274,11 @@ func (v *View) rebuild() string {
 		Fade    int        `json:"fade"`
 		Grafana string     `json:"grafana_url,omitempty"`
 		Demo    bool       `json:"demo,omitempty"`
+		App     string     `json:"app"`
+		Chart   string     `json:"chart,omitempty"`
 		Nodes   []nodeView `json:"nodes"`
 		Version string     `json:"version"`
-	}{Title: cfg.Title, Lang: cfg.Lang, TickMS: time.Duration(cfg.Tick).Milliseconds(), Fade: cfg.Fade, Grafana: v.grafana, Demo: v.demo, Nodes: []nodeView{}}
+	}{App: v.app, Chart: v.chart, Title: cfg.Title, Lang: cfg.Lang, TickMS: time.Duration(cfg.Tick).Milliseconds(), Fade: cfg.Fade, Grafana: v.grafana, Demo: v.demo, Nodes: []nodeView{}}
 	for _, n := range cfg.all() {
 		nv := nodeView{n.ID, n.Title, n.Note, n.Kind, n.Group, n.Tags, n.Tier, n.Replicas, n.Needs, n.Relay, cfg.slowUS(n), n.probed(), n.role != nil, nil, n.found}
 		if g := n.gauge; g != nil {
