@@ -13,16 +13,17 @@ import (
 
 // Config is the topology plus the rules that turn Prometheus counters into calls.
 type Config struct {
-	Title     string   `yaml:"title"`      // page header text
-	Lang      string   `yaml:"lang"`       // UI language: en (default) or ru
-	Tick      Duration `yaml:"tick"`       // frame length
-	Fade      int      `yaml:"fade"`       // silent frames before a line turns grey
-	DownAfter int      `yaml:"down_after"` // silent frames before a replica counts as dead
-	Slow      Duration `yaml:"slow"`       // latency that highlights an edge; 0 = never
-	Nodes     []Node   `yaml:"nodes"`
-	Calls     []Rule   `yaml:"calls"`
-	Gauges    []Gauge  `yaml:"gauges"`
-	Roles     []Role   `yaml:"roles"`
+	Title     string           `yaml:"title"`      // page header text
+	Lang      string           `yaml:"lang"`       // UI language: en (default) or ru
+	Tick      Duration         `yaml:"tick"`       // frame length
+	Fade      int              `yaml:"fade"`       // silent frames before a line turns grey
+	DownAfter int              `yaml:"down_after"` // silent frames before a replica counts as dead
+	Slow      Duration         `yaml:"slow"`       // latency that highlights an edge; 0 = never
+	Nodes     []Node           `yaml:"nodes"`
+	Calls     []Rule           `yaml:"calls"`
+	Gauges    []Gauge          `yaml:"gauges"`
+	Roles     []Role           `yaml:"roles"`
+	Auth      map[string]*Auth `yaml:"auth"` // credentials and TLS for fetching metrics, by name
 
 	byID map[string]*Node
 }
@@ -48,10 +49,12 @@ type Node struct {
 
 // Probe holds host:port[/path] addresses; a name resolves to all of its IPs, one replica each.
 // HTTP is also scraped for metrics; Scrape is metrics only and says nothing about liveness.
+// An HTTP or Scrape address may start with https://.
 type Probe struct {
 	HTTP   []string `yaml:"http"`
 	TCP    []string `yaml:"tcp"`
 	Scrape []string `yaml:"scrape"`
+	Auth   string   `yaml:"auth"`  // profile from the auth section; "none" turns the default profile off
 	URL    []string `yaml:"url"`   // external nodes only: full http(s) URLs
 	Every  Duration `yaml:"every"` // external nodes only: check interval; defaults to 60s
 }
@@ -143,6 +146,14 @@ func ParseConfig(raw []byte) (*Config, error) {
 	if c.Lang != "" && c.Lang != "en" && c.Lang != "ru" {
 		return nil, fmt.Errorf("lang %q: expected en or ru", c.Lang)
 	}
+	for name, a := range c.Auth {
+		if name == "none" || a == nil {
+			return nil, fmt.Errorf("auth %q: an empty profile or the reserved name \"none\"", name)
+		}
+		if err := a.validate(); err != nil {
+			return nil, fmt.Errorf("auth %q: %w", name, err)
+		}
+	}
 	c.byID = map[string]*Node{}
 	for i := range c.Nodes {
 		n := &c.Nodes[i]
@@ -199,6 +210,24 @@ func ParseConfig(raw []byte) (*Config, error) {
 			}
 		default:
 			return nil, fmt.Errorf("node %q: kind must be service, worker, store or external", n.ID)
+		}
+		for _, addr := range append(append([]string{}, n.Probe.HTTP...), n.Probe.Scrape...) {
+			if _, err := parseTarget(addr); err != nil {
+				return nil, fmt.Errorf("node %q: %w", n.ID, err)
+			}
+		}
+		for _, addr := range n.Probe.TCP {
+			if t, err := parseTarget(addr); err != nil || t.path != "" || strings.Contains(addr, "://") {
+				return nil, fmt.Errorf("node %q: tcp address %q: expected host:port", n.ID, addr)
+			}
+		}
+		if a := n.Probe.Auth; a != "" && a != "none" {
+			if c.Auth[a] == nil {
+				return nil, fmt.Errorf("node %q: probe.auth refers to unknown profile %q", n.ID, a)
+			}
+			if !n.Probe.scraped() {
+				return nil, fmt.Errorf("node %q: probe.auth needs an http or scrape address", n.ID)
+			}
 		}
 		c.byID[n.ID] = n
 	}
@@ -318,6 +347,19 @@ func ParseConfig(raw []byte) (*Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// authFor returns the node's auth profile and its name: the one it names, else "default" when declared.
+func (c *Config) authFor(n *Node) (string, *Auth) {
+	switch name := n.Probe.Auth; {
+	case name == "none":
+		return "", nil
+	case name != "":
+		return name, c.Auth[name]
+	case c.Auth["default"] != nil:
+		return "default", c.Auth["default"]
+	}
+	return "", nil
 }
 
 func compileAll(m map[string]string) (map[string]*regexp.Regexp, error) {

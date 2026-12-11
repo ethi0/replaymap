@@ -39,6 +39,9 @@ What the cluster has to provide — headless Services for replica counts, reacha
 | `grafanaUrl` | `""` | "Grafana ↗" link in the page header |
 | `frameAncestors` | `""` | who may embed the page in an iframe (CSP `frame-ancestors`); empty — the same origin only |
 | `extraArgs`, `extraEnv` | `[]` | extra command-line arguments and environment variables |
+| `extraVolumes`, `extraVolumeMounts` | `[]` | files for the `auth` profiles of the config: tokens, CA and client certificates |
+| `serviceAccountName` | `""` | an existing service account, when its token is the credential for fetching metrics |
+| `automountServiceAccountToken` | `false` | mount that token into the pod |
 | `image.repository` | `docker.io/ethi0/replaymap` | |
 | `image.tag` | chart's `appVersion` | |
 | `image.digest` | `""` | pin the image by digest; the tag is ignored then |

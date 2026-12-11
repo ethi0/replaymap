@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 — 2026-12-11
+
+- Metrics behind authentication and TLS: `https://` addresses and named `auth` profiles with a bearer token, basic
+  auth, extra headers, a CA and a client certificate. Secrets are files, re-read on every request.
+- The reason a scrape fails (`HTTP 401`, a certificate error) is logged, once per address.
+- A malformed probe address is a startup error; it used to be skipped silently.
+- Chart: `extraVolumes`, `extraVolumeMounts`, `serviceAccountName`, `automountServiceAccountToken`.
+
 ## 0.2.0 — 2026-12-11
 
 - Helm chart: `oci://ghcr.io/ethi0/charts/replaymap` ([charts/replaymap](charts/replaymap)). The chart is released

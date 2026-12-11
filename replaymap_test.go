@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"math"
@@ -637,5 +638,83 @@ func TestTags(t *testing.T) {
 		if _, err := ParseConfig([]byte(y)); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
+	}
+}
+
+// Metrics over HTTPS with a bearer token: the CA and the token come from files, a rotated token is picked up.
+func TestScrapeAuthAndTLS(t *testing.T) {
+	var token atomic.Value
+	token.Store("s3cret")
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token.Load().(string) || r.Header.Get("X-Scope-OrgID") != "team" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintln(w, "dep_total{dep=\"db\"} 1")
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	ca, tok := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "token")
+	os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	os.WriteFile(tok, []byte("s3cret\n"), 0o600)
+	addr := strings.TrimPrefix(srv.URL, "https://")
+
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+auth:
+  default: { bearer_token_file: %q, headers: { X-Scope-OrgID: team }, tls: { ca_file: %q } }
+  untrusted: { bearer_token_file: %q, headers: { X-Scope-OrgID: team } }
+nodes:
+  - { id: app, kind: service, probe: { http: ["https://%s/metrics"] } }
+  - { id: anon, kind: service, probe: { http: ["https://%s/metrics"], auth: none } }
+  - { id: nocert, kind: service, probe: { http: ["https://%s/metrics"], auth: untrusted } }
+  - { id: db, kind: external }
+calls:
+  - { metric: dep_total, to: $label.dep }
+`, tok, ca, tok, addr, addr, addr)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(cfg)
+	now := time.Unix(1_800_000_000, 0)
+	tick := func() map[string]NodeState {
+		now = now.Add(time.Second)
+		nodes, _ := c.Tick(context.Background(), now)
+		return nodes
+	}
+	nodes := tick()
+	if nodes["app"].Up != 1 {
+		t.Fatalf("a node with the token and the CA must be up: %+v", nodes["app"])
+	}
+	if nodes["anon"].Up != 0 || nodes["nocert"].Up != 0 {
+		t.Fatalf("no token or an unknown CA must not pass: anon %+v, nocert %+v", nodes["anon"], nodes["nocert"])
+	}
+	// The token is rotated: the old one is refused, the new file content is used at once.
+	token.Store("next")
+	tick()
+	if nodes = tick(); nodes["app"].Up != 0 {
+		t.Fatalf("the old token must be refused: %+v", nodes["app"])
+	}
+	os.WriteFile(tok, []byte("next"), 0o600)
+	if nodes = tick(); nodes["app"].Up != 1 {
+		t.Fatalf("the new token must be read from the file: %+v", nodes["app"])
+	}
+}
+
+func TestAuthConfig(t *testing.T) {
+	for name, y := range map[string]string{
+		"unknown profile":  "nodes:\n  - { id: a, kind: service, probe: { http: ['a:1/metrics'], auth: nope } }",
+		"auth on tcp only": "auth:\n  p: { bearer_token_file: /t }\nnodes:\n  - { id: a, kind: store, probe: { tcp: ['a:1'], auth: p } }",
+		"token and basic":  "auth:\n  p: { bearer_token_file: /t, basic_auth: { username: u, password_file: /p } }",
+		"cert without key": "auth:\n  p: { tls: { cert_file: /c } }",
+		"reserved name":    "auth:\n  none: { bearer_token_file: /t }",
+		"address":          "nodes:\n  - { id: a, kind: service, probe: { http: ['a/metrics'] } }",
+		"tcp with a path":  "nodes:\n  - { id: a, kind: store, probe: { tcp: ['a:1/x'] } }",
+	} {
+		if _, err := ParseConfig([]byte(y)); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	if tg, err := parseTarget("https://api.shop.svc:8443/metrics"); err != nil || !tg.https || tg.host != "api.shop.svc" || tg.port != "8443" || tg.path != "metrics" {
+		t.Fatalf("parseTarget: %+v, %v", tg, err)
 	}
 }

@@ -62,6 +62,45 @@ on by a pooler) is read from the exporter standing next to it: put the exporter 
 available to `calls` and `gauges` rules as if they came from the node, but the exporter is not a replica: the node
 is alive only if its own `http`/`tcp` address answers. A name that resolves to several exporters is read in full.
 
+### Authentication and TLS: `auth`
+
+By default metrics are fetched over plain HTTP without credentials. An address that starts with `https://` is
+fetched over TLS; credentials and TLS settings live in named profiles:
+
+```yaml
+auth:
+  default:                              # a profile named "default" applies to every node that names no other
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    tls:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+  legacy:
+    basic_auth: { username: scraper, password_file: /etc/replaymap/secrets/legacy-password }
+  mesh:
+    headers: { X-Scope-OrgID: team-a }  # extra request headers
+    tls:
+      ca_file: /etc/replaymap/mesh/ca.crt
+      cert_file: /etc/replaymap/mesh/tls.crt   # client certificate (mTLS) and its key
+      key_file: /etc/replaymap/mesh/tls.key
+      server_name: metrics.internal     # name expected in the certificate; defaults to the host of the address
+      insecure_skip_verify: false       # true turns the certificate check off
+
+nodes:
+  - { id: api,    kind: service, probe: { http: ["https://api-pods.shop.svc:8443/metrics"] } }              # default
+  - { id: old,    kind: service, probe: { http: ["old:8080/metrics"], auth: legacy } }
+  - { id: orders, kind: service, probe: { http: ["https://orders-pods.shop.svc:8443/metrics"], auth: mesh } }
+  - { id: public, kind: service, probe: { http: ["public:8080/metrics"], auth: none } }                     # no credentials
+```
+
+- A profile is used for the node's `http` and `scrape` addresses. `tcp` probes and the reachability checks of
+  external nodes send nothing.
+- Secrets are never written in the config: tokens and passwords are files, read on every request, so a rotated
+  token (a Kubernetes service account token, for example) is picked up without a restart. The CA file is read once.
+- Every replica is still dialled by its IP address; the certificate is checked against the host name of the address
+  (or `server_name`), and the same name is sent in the `Host` header.
+- `bearer_token_file` and `basic_auth` are mutually exclusive.
+- A refused request (`HTTP 401`, a certificate error) looks like a dead replica on the map; the reason is in
+  replaymap's log, once per address and again when it changes.
+
 ### Rules: `calls`
 
 Every rule maps a counter and/or a histogram to an edge.

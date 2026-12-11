@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -102,6 +103,8 @@ type Collector struct {
 	roles  map[string]roleVal
 	alive  map[string]bool // node has answered at least once
 	lat    map[[2]string]latency
+	tls    clients
+	warner
 
 	// Checks of external nodes run in the background; a frame only reads the last results.
 	extClient *http.Client
@@ -222,11 +225,11 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 		wg  sync.WaitGroup
 		run = func(n *Node, target string, isHTTP, aux bool) {
 			defer wg.Done()
-			hostport, path, _ := strings.Cut(target, "/")
-			host, port, err := net.SplitHostPort(hostport)
+			tg, err := parseTarget(target)
 			if err != nil {
 				return
 			}
+			host, port := tg.host, tg.port
 			ips := []string{host}
 			if net.ParseIP(host) == nil {
 				if ips, err = c.lookup(ctx, host); err != nil {
@@ -240,8 +243,11 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 					defer inner.Done()
 					r := probeResult{node: n, addr: addr, scraped: isHTTP, aux: aux}
 					if isHTTP {
-						body, err := c.get(ctx, "http://"+addr+"/"+path)
+						body, err := c.get(ctx, n, tg, addr)
 						if err != nil {
+							if ctx.Err() == nil { // a timeout of the frame is not worth a line
+								c.warn(n.ID+" "+addr, err.Error())
+							}
 							return
 						}
 						r.samples = parseSamples(body, c.want)
@@ -394,18 +400,34 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 	return nodes, edges
 }
 
-func (c *Collector) get(ctx context.Context, url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// get fetches the metrics of one replica: addr is its ip:port, the name stays in Host and in the TLS check.
+func (c *Collector) get(ctx context.Context, n *Node, tg target, addr string) ([]byte, error) {
+	name, auth := c.cfg.authFor(n)
+	client, scheme := c.client, "http"
+	if tg.https {
+		var err error
+		if client, err = c.tls.get(name, auth, tg.host); err != nil {
+			return nil, err
+		}
+		scheme = "https"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+addr+"/"+tg.path, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.client.Do(req)
+	if tg.https {
+		req.Host = net.JoinHostPort(tg.host, tg.port)
+	}
+	if err := auth.apply(req); err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return nil, io.ErrUnexpectedEOF
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }

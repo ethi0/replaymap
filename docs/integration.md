@@ -13,7 +13,7 @@ exposes counters from which calls can be derived. This page describes both.
 | Requirement | Why |
 |---|---|
 | replaymap can open TCP connections to every probed address | liveness of stores (`probe.tcp`) and scraping (`probe.http`) |
-| Metrics endpoints answer plain HTTP without authentication | replaymap sends no credentials and speaks no TLS yet |
+| Metrics endpoints answer plain HTTP, or HTTPS with a bearer token, basic auth or a client certificate | see `auth` in [configuration.md](configuration.md) |
 | A DNS name of a service resolves to **all** of its instances | every IP is counted as one replica (`2/3` in the node) |
 | A scrape answers within one frame (1 s by default) | a slower answer is a missed frame; `down_after` missed frames mean "down" |
 | A persistent volume of a few hundred MB | history: about 0.3 KB per frame, ~26 MB a day before gzip for a small system |
@@ -97,7 +97,7 @@ for latency — a rule may have only `latency:`.
 
 ## 3. Checklist
 
-- [ ] every service has a metrics endpoint reachable from replaymap without authentication
+- [ ] every service has a metrics endpoint reachable from replaymap; credentials, if needed, are in an `auth` profile
 - [ ] service names resolve to all instances (headless Services in Kubernetes)
 - [ ] calls are available by one of 2a / 2b / 2c
 - [ ] label values that name a target match node ids, or are listed in `alias`

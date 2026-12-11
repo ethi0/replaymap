@@ -50,6 +50,17 @@ frameAncestors: ""
 extraArgs: []
 extraEnv: []
 
+# Files for the `auth` profiles of the config (tokens, CA and client certificates): volumes and where to mount them.
+extraVolumes: []
+#  - { name: mesh, secret: { secretName: replaymap-mesh-client } }
+extraVolumeMounts: []
+#  - { name: mesh, mountPath: /etc/replaymap/mesh, readOnly: true }
+
+# replaymap does not talk to the Kubernetes API. A service account is needed only when its token is the credential
+# for fetching metrics (bearer_token_file); the account and its permissions are yours to create.
+serviceAccountName: ""
+automountServiceAccountToken: false
+
 # History and the links replaymap has seen. Without a volume replaymap works, but both are lost on restart.
 persistence:
   enabled: true

@@ -26,6 +26,10 @@
     "frameAncestors": { "type": "string" },
     "extraArgs": { "type": "array", "items": { "type": "string" } },
     "extraEnv": { "type": "array", "items": { "type": "object" } },
+    "extraVolumes": { "type": "array", "items": { "type": "object" } },
+    "extraVolumeMounts": { "type": "array", "items": { "type": "object" } },
+    "serviceAccountName": { "type": "string" },
+    "automountServiceAccountToken": { "type": "boolean" },
     "persistence": {
       "type": "object",
       "additionalProperties": false,

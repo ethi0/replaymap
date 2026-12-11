@@ -34,7 +34,7 @@ Both use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To
 registry the cluster can pull from and set it in `image.repository` and `image.tag` (or in the StatefulSet):
 
 ```bash
-docker build -t registry.example.com/tools/replaymap:0.2.0 . && docker push registry.example.com/tools/replaymap:0.2.0
+docker build -t registry.example.com/tools/replaymap:0.3.0 . && docker push registry.example.com/tools/replaymap:0.3.0
 ```
 
 ## What to prepare in the cluster
@@ -68,8 +68,23 @@ cluster give its host name: `tcp: ["db.example.internal:5432"]`.
 **NetworkPolicies.** If the cluster restricts traffic, allow replaymap's pod to reach the metrics ports of the services
 and the ports of the stores (egress from the `monitoring` namespace, ingress in the target namespaces).
 
-**Metrics endpoints.** They must answer plain HTTP without authentication inside the cluster. In a mesh with strict
-mTLS, exclude the metrics port from it or put replaymap into the mesh.
+**Metrics endpoints.** Plain HTTP needs nothing. For endpoints behind TLS or authentication (kube-rbac-proxy, a
+mesh with strict mTLS) describe the credentials in an `auth` profile ([configuration.md](configuration.md)) and give
+the pod the files it names. With the chart: a service account token —
+
+```yaml
+serviceAccountName: replaymap          # an account you created, allowed to GET /metrics
+automountServiceAccountToken: true
+```
+
+— or a Secret with a client certificate:
+
+```yaml
+extraVolumes:
+  - { name: mesh, secret: { secretName: replaymap-mesh-client } }
+extraVolumeMounts:
+  - { name: mesh, mountPath: /etc/replaymap/mesh, readOnly: true }
+```
 
 **Access to the UI.** replaymap has no login. Keep the Service `ClusterIP` and publish it through an Ingress with
 authentication (oauth2-proxy, the ingress controller's basic auth) or use `port-forward`. It must be served from

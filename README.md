@@ -88,7 +88,6 @@ so a short outage is not lost. "Detail ±5 min" opens ten minutes around the cur
 
 - **No authentication, no TLS.** Like Prometheus, it is meant for an internal network; put it behind a reverse proxy
   with authentication to expose it.
-- **No authentication towards the endpoints it scrapes.** `/metrics` must be reachable over plain HTTP from replaymap.
 - **No Prometheus API source.** replaymap scrapes endpoints directly; it cannot yet query an existing Prometheus.
 - **No per-request chains.** replaymap shows edges ("api called redis 14 times, p95 1.2 ms"), not "this request caused
   that one". That needs a trace store (Tempo, Jaeger).
