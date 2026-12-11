@@ -31,8 +31,9 @@ What the cluster has to provide — headless Services for replica counts, reacha
 
 | Value | Default | |
 |---|---|---|
-| `config` | a small example | contents of `replaymap.yml` as a string (`--set-file config=...`); a change restarts the pod |
-| `existingConfigMap` | `""` | use a ConfigMap you manage yourself (key `replaymap.yml`) instead of `config`; restart the pod yourself after changing it |
+| `config` | a small example | contents of `replaymap.yml` as a string (`--set-file config=...`); a change is picked up without a restart |
+| `existingConfigMap` | `""` | use a ConfigMap you manage yourself (key `replaymap.yml`) instead of `config` |
+| `basePath` | `""` | path prefix when the map shares a host name with other things: `/replaymap` |
 | `demo` | `false` | made-up traffic instead of polling |
 | `retention` | `168h` | how long history is kept |
 | `forget` | `24h` | silence after which a link disappears from the graph |
@@ -70,7 +71,11 @@ What the cluster has to provide — headless Services for replica counts, reacha
 
 - **No login.** Keep the Service `ClusterIP` and publish the map only behind authentication (oauth2-proxy, the
   ingress controller's basic auth), or use `port-forward`.
-- **Root of a host name only.** A path prefix (`/replaymap/`) is not supported.
+- **Config changes need no restart.** replaymap re-reads the file when it changes; in Kubernetes that is a minute
+  or two after the ConfigMap was updated. A config that does not parse is reported in the log and the running one
+  stays — check it first with `-check`.
+- **Under a path.** `basePath: /replaymap` serves the map at `https://host/replaymap/`. The proxy has to pass the
+  prefix on; the chart's Ingress does.
 - **The live stream is SSE** and needs response buffering off. For ingress-nginx:
 
   ```yaml

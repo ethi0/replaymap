@@ -17,7 +17,7 @@ helm upgrade --install replaymap oci://ghcr.io/ethi0/charts/replaymap -n monitor
 ```
 
 Checked on a single-node cluster (Docker Desktop, Kubernetes 1.34): replica counts through a headless Service follow
-scaling, history on the volume survives a pod restart, a changed config restarts the pod. Not checked:
+scaling, history on the volume survives a pod restart, a changed config is picked up without one. Not checked:
 NetworkPolicies, a real Ingress controller, multi-node clusters.
 
 ## Plain manifests
@@ -34,7 +34,7 @@ Both use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To
 registry the cluster can pull from and set it in `image.repository` and `image.tag` (or in the StatefulSet):
 
 ```bash
-docker build -t registry.example.com/tools/replaymap:0.8.0 . && docker push registry.example.com/tools/replaymap:0.8.0
+docker build -t registry.example.com/tools/replaymap:0.9.0 . && docker push registry.example.com/tools/replaymap:0.9.0
 ```
 
 ## What to prepare in the cluster
@@ -92,16 +92,17 @@ extraVolumeMounts:
 ```
 
 **Access to the UI.** replaymap has no login. Keep the Service `ClusterIP` and publish it through an Ingress with
-authentication (oauth2-proxy, the ingress controller's basic auth) or use `port-forward`. It must be served from
-the root of a host name: a path prefix (`/replaymap/`) is not supported yet. SSE needs response buffering off — for
+authentication (oauth2-proxy, the ingress controller's basic auth) or use `port-forward`. To put it under a path
+of a shared host name start it with `-base-path /replaymap` (`basePath` in the chart) and let the proxy pass the
+prefix on. SSE needs response buffering off — for
 ingress-nginx: `nginx.ingress.kubernetes.io/proxy-buffering: "off"`.
 
 **Storage.** One replica, `ReadWriteOnce`, 2 Gi is plenty for a week of a system with tens of nodes. Without a
 volume replaymap works, but history and known links are lost on restart.
 
-**Config changes.** replaymap reads the config at startup. The chart restarts the pod when `config` changes; with
-plain manifests or `existingConfigMap` do it yourself after editing the ConfigMap:
-`kubectl -n monitoring rollout restart statefulset/replaymap`.
+**Config changes.** replaymap re-reads its config when the file changes, without a restart: edit the ConfigMap (or
+run `helm upgrade`) and wait a minute or two — that is how long Kubernetes takes to refresh the file in the pod.
+Open pages reload themselves. A config that does not parse is reported in the log and the running one stays.
 
 **Traces.** To build the map from traces, run an OpenTelemetry Collector (contrib) in the cluster with the config
 from [`examples/otel/otel-collector.yml`](../examples/otel/otel-collector.yml) and probe its metrics port — see

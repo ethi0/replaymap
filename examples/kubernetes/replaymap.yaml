@@ -37,7 +37,7 @@ spec:
         fsGroup: 65534
       containers:
         - name: replaymap
-          image: ethi0/replaymap:0.8.0
+          image: ethi0/replaymap:0.9.0
           args: ["-config", "/etc/replaymap/replaymap.yml", "-data", "/data"]
           ports:
             - { name: http, containerPort: 9120 }

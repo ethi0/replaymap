@@ -4,13 +4,13 @@ replaymap {{ .Chart.AppVersion }} is installed as {{ include "replaymap.fullname
 
 Open:
 {{- range .Values.ingress.hosts }}
-  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ . }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ . }}{{ $.Values.basePath }}/
 {{- end }}
 {{- else }}
 
 Open the map:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "replaymap.fullname" . }} 9120:{{ .Values.service.port }}
-  http://localhost:9120
+  http://localhost:9120{{ .Values.basePath }}/
 {{- end }}
 {{- if .Values.demo }}
 

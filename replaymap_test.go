@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1018,5 +1019,90 @@ func TestVersionsInPageConfig(t *testing.T) {
 	var got struct{ App, Chart string }
 	if err := json.Unmarshal(newView(cfg, "", false).cur.Load().json, &got); err != nil || got.App != buildVersion() || got.Chart != "1.2.3" {
 		t.Fatalf("versions: %+v, %v", got, err)
+	}
+}
+
+// Behind a proxy that passes a path prefix on: everything is served under it, /healthz also at the root.
+func TestBasePath(t *testing.T) {
+	cfg, _ := ParseConfig([]byte("nodes:\n  - { id: a, kind: external }"))
+	srv := httptest.NewServer(under("replaymap/", routes(newView(cfg, "", false), nil, &Hub{subs: map[chan []byte]struct{}{}}, "'self'")))
+	defer srv.Close()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for path, want := range map[string]int{
+		"/replaymap/api/config": 200, "/replaymap/": 200, "/replaymap/app.js": 200, "/healthz": 200,
+		"/replaymap": 307, "/": 302, "/api/config": 404, "/app.js": 404,
+	} {
+		res, err := client.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Errorf("%s: status %d, want %d", path, res.StatusCode, want)
+		}
+	}
+	if h := under("", http.NotFoundHandler()); fmt.Sprintf("%T", h) != "http.HandlerFunc" {
+		t.Errorf("without a prefix the handler must be served as is: %T", h)
+	}
+}
+
+// A changed config file is picked up without a restart; a broken one leaves the running config in place.
+func TestConfigReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "replaymap.yml")
+	write := func(title, extra string) {
+		os.WriteFile(path, []byte("title: "+title+"\ntick: 200ms\nnodes:\n  - { id: a, kind: external }\n"+extra), 0o644)
+	}
+	write("one", "")
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hub := &Hub{subs: map[chan []byte]struct{}{}}
+	events, unsub := hub.Subscribe()
+	defer unsub()
+	view := newView(cfg, "", true)
+	store, _ := OpenStore(t.TempDir(), time.Hour, time.Hour)
+	source := func(c *Config) Source { return NewDemo(c) }
+	reload, hup := make(chan *Config, 1), make(chan os.Signal, 1)
+	go watchConfig(ctx, path, fileSum(path), 50*time.Millisecond, hup, reload)
+	go run(ctx, cfg, source(cfg), store, hub, view, &foundKeeper{}, source, reload)
+
+	title := func() string {
+		var v struct{ Title string }
+		json.Unmarshal(view.cur.Load().json, &v)
+		return v.Title
+	}
+	waitEvent := func() bool {
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case b := <-events:
+				if strings.HasPrefix(string(b), "event: config\n") {
+					return true
+				}
+			case <-deadline:
+				return false
+			}
+		}
+	}
+	write("two", "  - { id: b, kind: external }\n")
+	if !waitEvent() || title() != "two" || !strings.Contains(string(view.cur.Load().json), `"id":"b"`) {
+		t.Fatalf("the new config must be served and announced, title %q", title())
+	}
+	write("three", "  - { id: b, kind: nonsense }\n")
+	time.Sleep(300 * time.Millisecond)
+	if title() != "two" {
+		t.Fatalf("a broken config must not replace the running one, title %q", title())
+	}
+	write("four", "")
+	if !waitEvent() || title() != "four" {
+		t.Fatalf("a repaired config must be picked up, title %q", title())
+	}
+	// SIGHUP reloads even an unchanged file.
+	hup <- syscall.SIGHUP
+	if !waitEvent() {
+		t.Fatal("SIGHUP must reload the config")
 	}
 }

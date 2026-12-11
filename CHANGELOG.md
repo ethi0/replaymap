@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 — 2026-12-11
+
+- The config is re-read without a restart when the file changes (checked every few seconds, at once on `SIGHUP`).
+  History and discovered nodes stay, open pages reload. A file that does not parse leaves the running config.
+- `-base-path` / `REPLAYMAP_BASE_PATH`: the map can be served under a path prefix (`/replaymap/`).
+- Chart: `basePath`; a changed `config` no longer restarts the pod.
+
 ## 0.8.0 — 2026-12-11
 
 - Holes in the history are shown: where frames are missing for longer than a few frames, the activity strip has a

@@ -3,7 +3,10 @@
 ## `replaymap.yml`
 
 A typo in a key or a reference to a node that does not exist is a startup error, not a silent skip. Validate
-without starting: `replaymap -config replaymap.yml -check`. The file is read at startup only; restart replaymap after editing.
+without starting: `replaymap -config replaymap.yml -check`. A running replaymap re-reads the file when it changes
+(it looks every few seconds; `SIGHUP` forces it at once): the map continues with the new topology, open pages
+reload themselves, history stays. Counters are read afresh, so the first frame after a reload carries states only.
+A changed file that does not parse is reported in the log and the running config stays. Flags are not re-read.
 A full example: [`replaymap.example.yml`](../replaymap.example.yml).
 
 ```yaml
@@ -281,6 +284,7 @@ drop the static `note`: after a failover a note would be wrong.
 | `-forget` / `REPLAYMAP_FORGET` | `24h` | silence after which a link disappears from the graph |
 | `-grafana-url` / `REPLAYMAP_GRAFANA_URL` | — | "Grafana ↗" link in the header |
 | `-frame-ancestors` / `REPLAYMAP_FRAME_ANCESTORS` | `'self'` | who may embed the page in an iframe |
+| `-base-path` / `REPLAYMAP_BASE_PATH` | — | path prefix the page is served under (`/replaymap`), for a proxy that passes the prefix on; `/healthz` also stays at the root |
 | `-demo` / `REPLAYMAP_DEMO` | off | made-up traffic instead of polling |
 | `REPLAYMAP_CHART_VERSION` | — | version of the Helm chart, set by the chart; shown in the page header next to the version of replaymap |
 

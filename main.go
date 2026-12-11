@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -63,6 +64,7 @@ func main() {
 		grafana   = flag.String("grafana-url", env("REPLAYMAP_GRAFANA_URL", ""), "Grafana link in the header")
 		ancestors = flag.String("frame-ancestors", env("REPLAYMAP_FRAME_ANCESTORS", "'self'"), "who may embed the page in an iframe (CSP frame-ancestors)")
 		demo      = flag.Bool("demo", env("REPLAYMAP_DEMO", "") != "", "made-up traffic instead of probes")
+		basePath  = flag.String("base-path", env("REPLAYMAP_BASE_PATH", ""), "path prefix the page is served under, e.g. /replaymap")
 	)
 	check := flag.Bool("check", false, "validate the config and exit")
 	showVersion := flag.Bool("version", false, "print the version and exit")
@@ -72,6 +74,7 @@ func main() {
 		return
 	}
 
+	loaded := fileSum(*cfgPath)
 	cfg, err := LoadConfig(*cfgPath)
 	if err != nil {
 		log.Fatalf("config %s: %v", *cfgPath, err)
@@ -87,24 +90,30 @@ func main() {
 	if err != nil {
 		log.Fatalf("history: %v", err)
 	}
-	var src Source
-	if *demo {
-		src = NewDemo(cfg)
-	} else {
+	// source builds what produces frames for a config; called again when the config is reloaded.
+	source := func(cfg *Config) Source {
+		if *demo {
+			return NewDemo(cfg)
+		}
 		cfg.loadFound(*dataDir, *retention, time.Now())
-		src = NewCollector(cfg)
+		return NewCollector(cfg)
 	}
+	src := source(cfg)
 	hub := &Hub{subs: map[chan []byte]struct{}{}}
 	view := newView(cfg, *grafana, *demo)
 	found := &foundKeeper{dir: *dataDir, keep: *retention}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go run(ctx, cfg, src, store, hub, view, found)
+	reload := make(chan *Config, 1)
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go watchConfig(ctx, *cfgPath, loaded, 5*time.Second, hup, reload)
+	go run(ctx, cfg, src, store, hub, view, found, source, reload)
 
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           routes(view, store, hub, *ancestors),
+		Handler:           under(*basePath, routes(view, store, hub, *ancestors)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -148,14 +157,84 @@ func (k *foundKeeper) step(cfg *Config, view *View, hub *Hub, now time.Time) {
 	}
 }
 
+// fileSum is the fingerprint of the config file as it was loaded.
+func fileSum(path string) [32]byte {
+	raw, _ := os.ReadFile(path)
+	return sha256.Sum256(raw)
+}
+
+// watchConfig notices that the config file has changed — on SIGHUP at once, otherwise by looking at it every
+// few seconds, which also covers a Kubernetes ConfigMap — and hands over the new config. A file that does not
+// parse is reported and the running config stays.
+func watchConfig(ctx context.Context, path string, last [32]byte, every time.Duration, hup <-chan os.Signal, out chan *Config) {
+	sum := func() (raw []byte, h [32]byte, err error) {
+		if raw, err = os.ReadFile(path); err == nil {
+			h = sha256.Sum256(raw)
+		}
+		return
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		forced := false
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			forced = true
+		case <-t.C:
+		}
+		raw, h, err := sum()
+		if err != nil || (h == last && !forced) {
+			continue
+		}
+		last = h
+		cfg, err := ParseConfig(raw)
+		if err != nil {
+			log.Printf("config %s changed but is not valid, the running one stays: %v", path, err)
+			continue
+		}
+		select { // only the newest matters
+		case <-out:
+		default:
+		}
+		out <- cfg
+	}
+}
+
+// under serves h below a path prefix, for a proxy that passes the prefix on. /healthz also stays at the root.
+func under(base string, h http.Handler) http.Handler {
+	base = "/" + strings.Trim(base, "/")
+	if base == "/" {
+		return h
+	}
+	mux := http.NewServeMux()
+	mux.Handle(base+"/", http.StripPrefix(base, h))
+	mux.Handle("GET /healthz", h)
+	mux.Handle("GET /{$}", http.RedirectHandler(base+"/", http.StatusFound))
+	return mux
+}
+
 // run is the main loop: one frame per tick.
-func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub, view *View, found *foundKeeper) {
+func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub, view *View, found *foundKeeper, source func(*Config) Source, reload <-chan *Config) {
 	t := time.NewTicker(time.Duration(cfg.Tick))
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case next := <-reload:
+			// A new config: what was discovered under the old one is saved for the new one to pick up;
+			// counters are read afresh, so the first frame carries states only.
+			if cfg.Discover != nil {
+				if err := cfg.saveFound(found.dir, found.keep, time.Now()); err != nil {
+					log.Print(err)
+				}
+			}
+			cfg, src = next, source(next)
+			t.Reset(time.Duration(cfg.Tick))
+			hub.Event("config", view.swap(cfg))
+			log.Printf("config reloaded: %d nodes, %d rules, frame %s", len(cfg.Nodes), len(cfg.Calls), time.Duration(cfg.Tick))
 		case now := <-t.C:
 			nodes, edges := src.Tick(ctx, now)
 			found.step(cfg, view, hub, now)
@@ -217,7 +296,8 @@ type View struct {
 	app     string // version of replaymap, shown in the page header
 	chart   string // version of the Helm chart it was installed with, when the chart says so
 	static  fs.FS
-	files   []byte // hash of the UI files
+	files   []byte       // hash of the UI files
+	tick    atomic.Int64 // frame length, ms
 	cur     atomic.Pointer[viewData]
 }
 
@@ -243,9 +323,16 @@ func newView(cfg *Config, grafana string, demo bool) *View {
 	return v
 }
 
+// swap puts a reloaded config in place.
+func (v *View) swap(cfg *Config) string {
+	v.cfg = cfg
+	return v.rebuild()
+}
+
 // rebuild must run where the config is not being changed: at startup or in the main loop.
 func (v *View) rebuild() string {
 	cfg := v.cfg
+	v.tick.Store(time.Duration(cfg.Tick).Milliseconds())
 	type nodeView struct {
 		ID       string   `json:"id"`
 		Title    string   `json:"title"`
@@ -301,7 +388,6 @@ func (v *View) rebuild() string {
 }
 
 func routes(v *View, store *Store, hub *Hub, ancestors string) http.Handler {
-	tickMS := time.Duration(v.cfg.Tick).Milliseconds()
 	static := v.static
 
 	mux := http.NewServeMux()
@@ -322,6 +408,7 @@ func routes(v *View, store *Store, hub *Hub, ancestors string) http.Handler {
 		if from <= 0 || from >= to {
 			from = to - 10*time.Minute.Milliseconds()
 		}
+		tickMS := v.tick.Load()
 		frames, used := store.Query(from, to, max(step, 0), tickMS)
 		if used == 0 {
 			used = tickMS

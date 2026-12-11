@@ -26,8 +26,7 @@ spec:
     - host: {{ . | quote }}
       http:
         paths:
-          # The root only: replaymap does not work under a path prefix.
-          - path: /
+          - path: {{ default "/" $.Values.basePath }}
             pathType: Prefix
             backend:
               service:

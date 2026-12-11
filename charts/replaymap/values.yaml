@@ -15,7 +15,8 @@ fullnameOverride: ""
 
 # The contents of replaymap.yml: nodes of the graph and the rules that turn counters into calls
 # (docs/configuration.md). A multi-line string;
-# `--set-file config=replaymap.yml` takes it from a file. A change of the config restarts the pod.
+# `--set-file config=replaymap.yml` takes it from a file. A change is picked up without a restart, a minute or two
+# after `helm upgrade`: that is how long Kubernetes takes to refresh the file in the pod.
 #
 # The default is a small example; it draws a map, but its addresses do not exist in your cluster.
 # Replace it, or set `demo: true` to see the example with made-up traffic.
@@ -31,7 +32,7 @@ config: |
     - { metric: dep_calls_total, to: $label.dep, fail: { result: error } }
 
 # Use a ConfigMap that already exists instead of `config`. It must have the key `replaymap.yml`.
-# The pod is not restarted when such a ConfigMap changes: `kubectl rollout restart statefulset/<name>`.
+# A change of it is picked up the same way, without a restart.
 existingConfigMap: ""
 
 # Made-up traffic instead of polling: a way to look at the map before the topology is written.
@@ -41,6 +42,9 @@ demo: false
 retention: 168h
 # Silence after which a link disappears from the graph.
 forget: 24h
+# Path prefix when the map shares a host name with other things: "/replaymap". The proxy must pass the prefix on
+# (not strip it); the Ingress of this chart does. Empty — the root.
+basePath: ""
 # "Grafana ↗" link in the page header; empty — no link.
 grafanaUrl: ""
 # Who may embed the page in an iframe (CSP frame-ancestors), for example "'self' https://grafana.example.com".
@@ -78,7 +82,7 @@ service:
   annotations: {}
 
 # replaymap has no login: publish it only behind authentication (oauth2-proxy, the controller's basic auth).
-# It must be served from the root of a host name — a path prefix is not supported. The live stream is SSE and
+# To serve it under a path of a shared host name set `basePath`. The live stream is SSE and
 # needs response buffering off; for ingress-nginx: nginx.ingress.kubernetes.io/proxy-buffering: "off".
 ingress:
   enabled: false
