@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 — 2026-12-11
+
+- A link to a moment: while the map is paused the address of the page carries the frame (`at`), the history window
+  (`win`, `to`) and the selection (`sel`); opening it shows the same frame.
+
 ## 0.6.1 — 2026-12-11
 
 - The page header shows the version of replaymap and, when installed with the Helm chart, the version of the chart.

@@ -88,6 +88,8 @@ age and latency (p95). Clicking a link puts that one link in focus — it and it
 its last calls are shown on the right; a second click on it (or a click on empty space, or `Esc`) clears the focus.
 A node with a role (`roles` in the config: primary / standby, read from a metric) prints it next to the name. A link without calls for longer than `REPLAYMAP_FORGET` (a day) disappears from the graph.
 
+A paused map can be sent as a link: the address bar follows the frame, the window and the selection.
+
 Below the graph: the activity strip (bar height — number of calls, red part — failures, red line at the bottom —
 some node is down) and the scrubber. Keys: space — pause, ←/→ — one frame.
 

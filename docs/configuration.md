@@ -284,7 +284,14 @@ drop the static `note`: after a failover a note would be wrong.
 | `-demo` / `REPLAYMAP_DEMO` | off | made-up traffic instead of polling |
 | `REPLAYMAP_CHART_VERSION` | — | version of the Helm chart, set by the chart; shown in the page header next to the version of replaymap |
 
-Page parameters: `?embed=1` — graph and scrubber only, `?theme=dark|light`, `?lang=en|ru`.
+Page parameters: `?embed=1` — graph and scrubber only, `?theme=dark|light`, `?lang=en|ru`, `?tag=core` — focus on a
+tag.
+
+**A link to a moment.** When the map is paused, the address of the page follows what is shown, so the address
+bar is the link to send: `?at=<unix ms>` is the frame, `win` and `to` are the history window it was found in (seconds
+and its end), `sel=<node>` or `sel=<from>><to>` is the selected node or link. Opened later, the link loads that
+window — or ten minutes around the moment when there is no window — and stops on the frame. It works for as long
+as the history is kept. Following live or playing back, the address stays clean.
 
 ## History
 

@@ -251,6 +251,7 @@ const isSlow = (e, to) => !!(e.us && byId[to] && byId[to].slow_us && e.us >= byI
 
 function select(set) {
   sel = set;
+  syncURL();
   document.querySelectorAll('#groups button').forEach(b => b.classList.toggle('on', !!(sel && sel.group === b.dataset.group)));
   document.querySelectorAll('#tags button').forEach(b => b.classList.toggle('on', !!(sel && sel.tag === b.dataset.tag)));
   render(false);
@@ -437,7 +438,43 @@ function drawStrip() {
   ctx.fillRect(Math.round((idx + 0.5) * bw), 0, 1.5, hh);
 }
 
+/* ---------- the address of the page follows what is shown: a paused moment can be sent as a link ---------- */
+let urlTimer = null;
+function syncURL() {
+  clearTimeout(urlTimer);
+  urlTimer = setTimeout(() => {
+    const p = new URLSearchParams(location.search);
+    ['at', 'win', 'to', 'sel'].forEach(k => p.delete(k));
+    const S = view.snaps[idx];
+    // Following live or playing back, the moment keeps moving: there is nothing to pin.
+    if (S && mode === 'paused') {
+      p.set('at', S.t);
+      if (view.win) { p.set('win', view.win); p.set('to', view.to); }
+    }
+    if (sel && sel.edge) p.set('sel', sel.edge);
+    else if (sel && sel.size === 1 && !sel.group && !sel.tag) p.set('sel', [...sel][0]);
+    const q = p.toString(), next = location.pathname + (q ? '?' + q : '');
+    if (next !== location.pathname + location.search) history.replaceState(null, '', next);
+  }, 250);
+}
+// Opens what a link points at: ?at=<ms> alone is ±5 minutes around the moment; with win and to, that window.
+async function openLink() {
+  const at = +params.get('at'), win = params.get('win'), to = +params.get('to');
+  if (at > 0) {
+    if (to > 0 && [...$('#win').options].some(o => o.value === win && win !== '0')) {
+      $('#win').value = win;
+      const d = new Date(to - new Date(to).getTimezoneOffset() * 60000);
+      $('#until').value = d.toISOString().slice(0, 16);
+      await loadWindow(undefined, { to, at });
+    } else await loadWindow(at);
+  }
+  const s = params.get('sel');
+  if (s && s.includes('>') && s.split('>').every(id => byId[id])) select(Object.assign(new Set(s.split('>')), { edge: s }));
+  else if (s && byId[s]) select(new Set([s]));
+}
+
 function updateTransport() {
+  syncURL();
   const n = view.snaps.length, S = view.snaps[idx], m = $('#mode');
   $('#scrub').max = Math.max(0, n - 1);
   $('#scrub').value = Math.max(0, idx);
@@ -484,11 +521,12 @@ async function fetchHistory(from, to, step) {
   if (!r.ok) throw new Error('history: ' + r.status);
   return r.json();
 }
-async function loadWindow(center) {
+async function loadWindow(center, link) {
   const win = +$('#win').value;
   if (!win && center === undefined) return goLive();
   $('#until').disabled = false;
-  const until = $('#until').value ? new Date($('#until').value).getTime() : Date.now();
+  // A link carries the exact end of its window; the field keeps minutes only.
+  const until = link ? link.to : $('#until').value ? new Date($('#until').value).getTime() : Date.now();
   // The step keeps a window within ~700 frames; "Detail" loads 10 minutes without merging.
   const from = center !== undefined ? center - 300000 : until - win * 1000;
   const to = center !== undefined ? center + 300000 : until;
@@ -498,8 +536,10 @@ async function loadWindow(center) {
   try {
     const res = await fetchHistory(from, to, step);
     view = makeBuf(res.frames, res.step_ms);
+    if (center === undefined) { view.win = win; view.to = Math.round(to); }
     idx = view.snaps.length - 1;
-    if (center !== undefined) view.snaps.forEach((s, i) => { if (s.t <= center) idx = i; });
+    const at = center !== undefined ? center : link ? link.at : undefined;
+    if (at !== undefined) view.snaps.forEach((s, i) => { if (s.t <= at) idx = i; });
     render(false);
   } catch (err) {
     $('#mode').textContent = t('historyFailed');
@@ -563,6 +603,7 @@ async function start() {
   // ?tag=core opens the map focused on a tag.
   const startTag = params.get('tag');
   if (startTag) document.querySelectorAll('#tags button').forEach(b => { if (b.dataset.tag === startTag) b.click(); });
+  await openLink();
   window.addEventListener('resize', drawStrip);
   document.addEventListener('keydown', ev => {
     if (/^(INPUT|SELECT|BUTTON)$/.test(ev.target.tagName)) return;
