@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0 — 2026-12-11
+
+- A link into a node that is down is drawn as a red dotted line when no calls are measured on it. Before, a link
+  counted only on the called side went grey exactly when its target failed. The rule works on recorded history too.
+
 ## 0.5.0 — 2026-12-11
 
 - Discovered nodes: with the `discover` section an end of a call that names no node becomes a node instead of

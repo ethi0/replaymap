@@ -246,6 +246,7 @@ function fmtUS(us) {
   const ms = us / 1000;
   return ms < 10 ? ms.toFixed(1) + ' ms' : ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + ' s';
 }
+const targetDown = (to, S) => !!byId[to] && nodeCls(byId[to], S) === 'down';
 const isSlow = (e, to) => !!(e.us && byId[to] && byId[to].slow_us && e.us >= byId[to].slow_us);
 
 function select(set) {
@@ -301,7 +302,10 @@ function render(fire) {
     }
     const age = Math.round((S.t - e.t) / view.step), now = age <= 0, stuck = e.fail > 0 && e.ok === 0, total = e.ok + e.fail;
     const slow = isSlow(e, E.to);
-    E.g.setAttribute('class', `edge ${stuck ? 'fail stuck' : slow ? 'slow' : E.kind}${dim}`);
+    // Nothing is measured on an edge into a node that is down when only that node counts its calls:
+    // such an edge would quietly turn grey. It is drawn as cut off instead.
+    const cut = !now && !stuck && targetDown(E.to, S);
+    E.g.setAttribute('class', `edge ${stuck ? 'fail stuck' : cut ? 'cut' : slow ? 'slow' : E.kind}${dim}`);
     E.hp.setAttribute('stroke-width', (2 + Math.min(4, Math.log2(total || 1) * 0.7)).toFixed(2));
     E.hot.setAttribute('class', 'hot' + (now ? ' now' : ''));
     if (now && fire) { void E.hp.getBoundingClientRect(); E.hot.setAttribute('class', 'hot now fire'); }
@@ -380,6 +384,7 @@ function renderDetail(S) {
       const slow = isSlow(e, b);
       body.appendChild(h('p', e.fail && !e.ok ? 'c-fail' : slow ? 'c-warn' : 'c-muted',
         `${t('ago', fmtSpan(S.t - e.t))} · ${e.ok + e.fail}` + (e.fail ? ` (${e.fail}✕)` : '') + (e.us ? ` · p95 ${fmtUS(e.us)}` : '')));
+      if (e.t !== S.t && targetDown(b, S)) body.appendChild(h('p', 'c-fail', t('cutNote', byId[b].title)));
     }
     return;
   }
@@ -395,7 +400,7 @@ function renderDetail(S) {
     const e = S.edges[k], li = h('li');
     li.appendChild(h('span', '', `${arrow} ${other}`));
     if (!e) li.appendChild(h('span', 'c-muted', t('notSeen')));
-    else li.appendChild(h('span', e.fail && !e.ok ? 'c-fail' : isSlow(e, k.split('>')[1]) ? 'c-warn' : 'c-muted', `${t('ago', fmtSpan(S.t - e.t))} · ${e.ok + e.fail}` + (e.fail ? ` (${e.fail}✕)` : '') + (e.us ? ` · p95 ${fmtUS(e.us)}` : '')));
+    else li.appendChild(h('span', e.fail && !e.ok || (e.t !== S.t && targetDown(k.split('>')[1], S)) ? 'c-fail' : isSlow(e, k.split('>')[1]) ? 'c-warn' : 'c-muted', `${t('ago', fmtSpan(S.t - e.t))} · ${e.ok + e.fail}` + (e.fail ? ` (${e.fail}✕)` : '') + (e.us ? ` · p95 ${fmtUS(e.us)}` : '')));
     ul.appendChild(li);
   };
   const keys = new Set(declared);

@@ -74,6 +74,7 @@ cd examples/otel && docker compose up --build  # http://localhost:9120
 | Amber line | the call was slower than the `slow` threshold |
 | Line turns grey | no calls; the colour fades over `fade` frames (8), the link itself stays |
 | Red dashed line | the last frame with calls had only failures. Stays until a successful call passes over the same link |
+| Red dotted line | the called node is down and no calls are measured on this link — typical when only the called side counts them. Without it such a link would just turn grey during the outage |
 | Sparse dashes | the dependency is declared in `needs`, no call has been seen yet |
 | Thickness and number | calls per frame; `12 3✕` is twelve calls, three of them failed |
 | Dot in a node, `2/3` | replicas answering out of the expected: green — all, yellow — some, red — none |

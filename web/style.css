@@ -91,6 +91,9 @@ svg#map { display: block; }
 .edge.declared .base polygon { display: none; }
 .edge.stuck .base { color: var(--fail); opacity: .55; }
 .edge.stuck .base path { stroke-dasharray: 5 4; }
+.edge.cut .base { color: var(--fail); opacity: .7; }   /* the target is down and nothing is measured */
+.edge.cut .base path { stroke-dasharray: 1.5 6; stroke-width: 2; }
+.edge.cut .hot { display: none; }
 .edge .hot { opacity: 0; transition: opacity .95s linear; }
 .edge .hot.now { transition: none; }
 .edge.ok .hot { color: var(--ok); }
@@ -116,6 +119,7 @@ svg#map { display: block; }
 .legend i.store { border-color: var(--store); }
 .legend i.slow { border-color: var(--warn); }
 .legend i.fail { border-color: var(--fail); border-top-style: dashed; }
+.legend i.cut { border-color: var(--fail); border-top-style: dotted; }
 .legend i.declared { border-top: 1px dotted var(--idle); }
 .legend i.thick { border-top-width: 6px; border-color: var(--ok); }
 
