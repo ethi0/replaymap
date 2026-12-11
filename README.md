@@ -39,6 +39,16 @@ helm install replaymap oci://ghcr.io/ethi0/charts/replaymap --set demo=true
 kubectl port-forward svc/replaymap 9120:9120      # http://localhost:9120
 ```
 
+No topology to write, from a Prometheus you already have — the ends of calls become nodes
+([examples/prometheus/discover.yml](examples/prometheus/discover.yml)):
+
+```yaml
+prometheus: { url: "http://prometheus.monitoring.svc:9090", every: 30s }
+discover: { targets: job }
+calls:
+  - { metric: dep_calls_total, from: $label.job, to: $label.dep, fail: { result: error } }
+```
+
 A map built from traces (replaymap + OpenTelemetry Collector + a trace generator):
 
 ```bash
@@ -90,7 +100,6 @@ so a short outage is not lost. "Detail ±5 min" opens ten minutes around the cur
   with authentication to expose it.
 - **No per-request chains.** replaymap shows edges ("api called redis 14 times, p95 1.2 ms"), not "this request caused
   that one". That needs a trace store (Tempo, Jaeger).
-- **Topology is written by hand.** A label value that matches no node id is dropped, not turned into a node.
 - **One instance.** History lives on its disk.
 
 ## Code

@@ -112,7 +112,7 @@ access to that server only. A full example: [`examples/prometheus/replaymap.yml`
 ```yaml
 prometheus:
   url: http://prometheus.monitoring.svc:9090
-  every: 30s                    # how often to ask; set it to the scrape interval of the server (default 15s)
+  every: 30s                    # the scrape interval of the server (default 15s)
   auth: default                 # a profile from the auth section, when the API needs credentials or TLS settings
   selector: 'namespace="shop"'  # extra label matchers added to every query
 
@@ -141,13 +141,49 @@ nodes:
   only supplies its series. `probe.prom` cannot be combined with `http` or `scrape` on one node; different nodes
   may use different sources.
 - **One query per poll** asks for the current value of every series named in the rules, whatever the number of
-  nodes. Narrow it with `selector` on a large server.
+  nodes. replaymap polls twice per `every`, so that a scrape is never missed. Narrow the query with `selector` on a
+  large server.
 - **Time resolution.** Prometheus learns new values once per scrape, so the calls of one poll interval are known
   only at its end. replaymap spreads them evenly over the frames until the next poll: the map is one interval
   behind and shows the average pace of the interval, not second-by-second bursts. Latency is the p95 of the
-  interval. With `every` shorter than the scrape interval lines blink; with a longer one the delay grows.
+  interval. With `every` much shorter than the scrape interval lines blink; with a longer one the delay grows.
 - **When Prometheus does not answer**, the nodes it decides show "no data" rather than "offline" after one and a
   half intervals; the reason is in replaymap's log.
+
+### Discovered nodes: `discover`
+
+Without this section a `$label` value that names no node is dropped, and every node has to be written by hand.
+With it, such a value becomes a node, so a map can start from the rules alone
+([`examples/prometheus/discover.yml`](../examples/prometheus/discover.yml)):
+
+```yaml
+prometheus: { url: "http://prometheus.monitoring.svc:9090", every: 30s }
+discover:
+  targets: job        # optional, needs prometheus: see below
+  limit: 200          # most nodes to discover (default 200)
+calls:
+  - { metric: dep_calls_total, from: $label.job, to: $label.dep, fail: { result: error } }
+```
+
+- **What becomes a node.** Any end of a call — `from` or `to` taken from a label — that is neither a node id nor
+  an `alias` key. Things that take part in no call do not appear, so the map is not flooded with every target
+  Prometheus knows.
+- **What a discovered node looks like.** A dashed box without a state, like a hand-written `kind: external` node:
+  replaymap knows it is called, not whether it is alive. Its column is chosen from the calls: one to the right of
+  whoever calls it.
+- **`targets`.** With a Prometheus source, a discovered node whose id equals a value of this label on the `up`
+  series is drawn as a service with replicas: as many as Prometheus has targets with that value, up when `up` is 1.
+  Use the label that carries the same names as the call ends: `job`, `service`, `container`, `app`.
+- **Mixing with hand-written nodes.** Nodes from the config always win and keep their columns, groups, tags, gauges
+  and thresholds; discovery only fills in what they do not cover. A good path: start with rules alone, look at the
+  map, then write down the nodes that deserve a title, a group or a probe of their own.
+- **Discovery works without Prometheus too** — for the label values of directly scraped counters; `targets` is
+  then not available and all discovered nodes are bare call ends.
+- **Stability.** Discovered nodes are remembered in `<data>/discovered.json` and survive a restart. A node whose
+  series have not been seen for the retention period is forgotten. An open page reloads itself when the set of
+  nodes changes.
+- **`limit`** protects from a label with unbounded values (a URL, a user id): past it new values are dropped and
+  a line in the log says so. A value longer than 80 characters or containing `>` is never taken.
 
 ### Rules: `calls`
 
@@ -174,7 +210,8 @@ calls:
   of one frame, estimated the way `histogram_quantile` does it, so its precision is the bucket width.
 - The first poll of a replica only remembers the values. A counter that went down is counted from zero (the process
   restarted).
-- A `$label` value that is neither a node id nor an `alias` key is dropped.
+- A `$label` value that is neither a node id nor an `alias` key is dropped — or becomes a node when `discover`
+  is on.
 
 ### Values on nodes: `gauges`
 

@@ -106,6 +106,9 @@ type Collector struct {
 	tls    clients
 	warner
 
+	links  map[[2]string]bool // edges seen since the start, for placing discovered nodes
+	relink bool
+
 	// Prometheus source: polled in the background, a frame takes the answer when it is there.
 	promNodes []*Node // nodes with a prom selector, in config order
 	promWant  map[string]bool
@@ -142,6 +145,9 @@ func NewCollector(cfg *Config) *Collector {
 				c.promWant[n.upMetric()] = true
 			}
 		}
+		if d := cfg.Discover; d != nil && d.Targets != "" {
+			c.promWant["up"] = true
+		}
 	}
 	return c
 }
@@ -149,6 +155,7 @@ func NewCollector(cfg *Config) *Collector {
 func newCollector(cfg *Config) *Collector {
 	return &Collector{
 		orphan:  &Node{},
+		links:   map[[2]string]bool{},
 		pending: map[[2]string]*spread{},
 		cfg:     cfg,
 		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second}},
@@ -341,7 +348,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 		forgetAfter = max(forgetAfter, 4*time.Duration(p.Every))
 	}
 	hold := func(n *Node) time.Duration {
-		if len(n.Probe.Prom) > 0 {
+		if n.fromProm() {
 			return promHold
 		}
 		return grace
@@ -353,8 +360,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 		c.roles[id] = roleVal{text, now}
 	}
 	nodes := map[string]NodeState{}
-	for i := range c.cfg.Nodes {
-		n := &c.cfg.Nodes[i]
+	for _, n := range c.cfg.all() {
 		if n.Kind == "external" {
 			if n.probed() {
 				nodes[n.ID] = c.external(n, now)
@@ -362,6 +368,9 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 			continue
 		}
 		st := NodeState{Want: n.Replicas, Unknown: n.Optional && !c.alive[n.ID]}
+		if n.viaTargets {
+			st.Want = n.want
+		}
 		if n.promLive() && now.Sub(c.promOK) > promHold {
 			st.Unknown = true // Prometheus does not answer: the state is not known, which is not "offline"
 		}
@@ -399,6 +408,10 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 		}
 	}
 	edges := c.cfg.finish(acc)
+	if c.cfg.Discover != nil && (c.relink || c.cfg.dirty) {
+		c.cfg.placeFound(c.links)
+		c.relink = false
+	}
 	// Latency is attached only while it is fresh.
 	for i := range edges {
 		k := [2]string{edges[i].From, edges[i].To}
@@ -461,7 +474,7 @@ func (c *Collector) ingest(ok []probeResult, now time.Time, acc map[[2]string]*E
 				delta = s.value - prev
 			}
 			// Zero increases pass too: a histogram needs all of its bounds.
-			c.route(acc, hist, r.node, s, delta)
+			c.route(acc, hist, r.node, s, delta, now)
 		}
 		rep.series, rep.primed = cur, true
 	}
@@ -508,7 +521,7 @@ func (c *Collector) get(ctx context.Context, n *Node, tg target, addr string) ([
 }
 
 // route applies the calls rules to the increase of one series.
-func (c *Collector) route(acc map[[2]string]*Edge, hist map[[2]string]buckets, self *Node, s sample, delta float64) {
+func (c *Collector) route(acc map[[2]string]*Edge, hist map[[2]string]buckets, self *Node, s sample, delta float64, now time.Time) {
 	for i := range c.cfg.Calls {
 		r := &c.cfg.Calls[i]
 		isCalls := r.Metric != "" && r.Metric == s.name
@@ -519,9 +532,21 @@ func (c *Collector) route(acc map[[2]string]*Edge, hist map[[2]string]buckets, s
 		if (r.on != nil && !r.on[self.ID]) || !all(r.match, s.labels) || anyOf(r.skip, s.labels) {
 			continue
 		}
-		from, to := r.end(c.cfg, r.From, self, s.labels), r.end(c.cfg, r.To, self, s.labels)
+		from, to := r.end(c.cfg, r.From, self, s.labels, now), r.end(c.cfg, r.To, self, s.labels, now)
 		if from == "" || to == "" || from == to {
 			continue
+		}
+		if c.cfg.Discover != nil {
+			// Remember who can call whom, even before the first call: discovered nodes are placed by it
+			// and kept for as long as their series exist.
+			if k := [2]string{from, to}; !c.links[k] {
+				c.links[k], c.relink = true, true
+			}
+			for _, id := range [2]string{from, to} {
+				if n := c.cfg.byID[id]; n.found {
+					n.seen = now.UnixMilli()
+				}
+			}
 		}
 		if isLatency {
 			le, err := strconv.ParseFloat(s.labels["le"], 64)
@@ -579,7 +604,7 @@ func quantileUS(b buckets, q float64) int64 {
 	return int64(prevLE * 1e6)
 }
 
-func (r *Rule) end(cfg *Config, spec string, self *Node, labels map[string]string) string {
+func (r *Rule) end(cfg *Config, spec string, self *Node, labels map[string]string, now time.Time) string {
 	switch {
 	case spec == "$self":
 		return self.ID
@@ -588,7 +613,7 @@ func (r *Rule) end(cfg *Config, spec string, self *Node, labels map[string]strin
 		if a, ok := r.Alias[v]; ok {
 			v = a
 		}
-		if cfg.byID[v] == nil {
+		if cfg.byID[v] == nil && !cfg.discover(v, now) {
 			return "" // dependency that is not in the topology
 		}
 		return v

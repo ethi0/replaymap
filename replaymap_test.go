@@ -448,7 +448,7 @@ gauges:
 // /api/config carries a version and every stream starts by naming it.
 func TestConfigVersion(t *testing.T) {
 	version := func(cfg *Config) string {
-		srv := httptest.NewServer(routes(cfg, nil, &Hub{subs: map[chan []byte]struct{}{}}, "", "'self'", false))
+		srv := httptest.NewServer(routes(newView(cfg, "", false), nil, &Hub{subs: map[chan []byte]struct{}{}}, "'self'"))
 		defer srv.Close()
 		res, err := http.Get(srv.URL + "/api/config")
 		if err != nil {
@@ -797,8 +797,8 @@ mesh_total{job="mesh",instance="m",src="mobile",dst="api"} 50`)
 			t.Fatalf("between polls the state holds and nothing is called: %+v %+v", nodes, edges)
 		}
 	}
-	if queries.Load() != 1 {
-		t.Fatalf("one poll per interval, got %d", queries.Load())
+	if queries.Load() != 2 {
+		t.Fatalf("two polls per interval, got %d", queries.Load())
 	}
 
 	// Second poll: 10 calls and 5 failures over the interval, replica b and the database are down.
@@ -810,21 +810,22 @@ dep_total{job="api",instance="a",dep="db",result="ok"} 110
 dep_total{job="api",instance="a",dep="db",result="error"} 5
 mesh_total{job="mesh",instance="m",src="mobile",dst="api"} 57`)
 	var ok, bad, mesh int64
-	for i := 0; i < 5; i++ {
+	busy := 0
+	for i := 0; i < 9; i++ {
 		nodes, edges = tick()
-		if e := edges["api>db"]; e.OK != 2 || e.Fail != 1 {
-			t.Fatalf("frame %d: calls must be spread evenly: %+v", i, edges)
+		if e, called := edges["api>db"]; called {
+			busy++
+			if e.OK != 2 || e.Fail != 1 {
+				t.Fatalf("frame %d: calls must be spread evenly: %+v", i, edges)
+			}
+			if nodes["api"].Up != 1 || nodes["db"].Up != 0 || nodes["db"].Unknown {
+				t.Fatalf("frame %d: api 1/2, db offline by pg_up: %+v", i, nodes)
+			}
 		}
 		ok, bad, mesh = ok+edges["api>db"].OK, bad+edges["api>db"].Fail, mesh+edges["mobile>api"].OK
-		if nodes["api"].Up != 1 || nodes["db"].Up != 0 || nodes["db"].Unknown {
-			t.Fatalf("frame %d: api 1/2, db offline by pg_up: %+v", i, nodes)
-		}
-		if i < 4 {
-			vec.Store(vec.Load()) // the next poll comes after the fifth frame
-		}
 	}
-	if ok != 10 || bad != 5 || mesh != 7 {
-		t.Fatalf("spread totals: ok %d, fail %d, mesh %d", ok, bad, mesh)
+	if ok != 10 || bad != 5 || mesh != 7 || busy != 5 {
+		t.Fatalf("an interval of calls over five frames: ok %d, fail %d, mesh %d, frames %d", ok, bad, mesh, busy)
 	}
 
 	// Prometheus stops answering: after a poll interval and a half the nodes it decides have no data.
@@ -850,5 +851,162 @@ func TestPrometheusConfig(t *testing.T) {
 		if _, err := ParseConfig([]byte(y)); err == nil {
 			t.Errorf("%s: no error", name)
 		}
+	}
+}
+
+// Discovery: a call end that matches no node becomes one, is placed next to its caller, survives a restart
+// and makes open pages reload.
+func TestDiscoverFromCalls(t *testing.T) {
+	var body atomic.Value
+	body.Store("")
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body.Load()) }))
+	defer app.Close()
+	yml := fmt.Sprintf(`
+discover: { limit: 3 }
+nodes:
+  - { id: app, kind: service, tier: 1, probe: { http: ["%s/metrics"] } }
+calls:
+  - { metric: http_total, from: $label.client }
+  - { metric: dep_total, to: $label.dep, fail: { result: error } }
+`, strings.TrimPrefix(app.URL, "http://"))
+	cfg, err := ParseConfig([]byte(yml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	c := NewCollector(cfg)
+	view := newView(cfg, "", false)
+	hub := &Hub{subs: map[chan []byte]struct{}{}}
+	events, cancel := hub.Subscribe()
+	defer cancel()
+	keeper := &foundKeeper{dir: dir, keep: time.Hour}
+	v0 := view.cur.Load().version
+	now := time.Unix(1_800_000_000, 0)
+	step := func(metrics string) map[string]Edge {
+		body.Store(metrics)
+		now = now.Add(time.Second)
+		_, edges := c.Tick(context.Background(), now)
+		keeper.step(cfg, view, hub, now)
+		m := map[string]Edge{}
+		for _, e := range edges {
+			m[e.From+">"+e.To] = e
+		}
+		return m
+	}
+	step(`dep_total{dep="cache",result="ok"} 5`)
+	edges := step(`dep_total{dep="cache",result="ok"} 7
+dep_total{dep="queue",result="error"} 1
+dep_total{dep="bad>id",result="ok"} 1
+http_total{client="mobile"} 4`)
+	if edges["app>cache"].OK != 2 || edges["app>queue"].Fail != 1 || edges["mobile>app"].OK != 4 || len(edges) != 3 {
+		t.Fatalf("calls to discovered nodes: %+v", edges)
+	}
+	if n := cfg.byID["cache"]; n == nil || !n.found || n.Kind != "external" || n.Tier != 2 {
+		t.Fatalf("cache must be discovered one column right of app: %+v", n)
+	}
+	if n := cfg.byID["mobile"]; n == nil || n.Tier != 0 {
+		t.Fatalf("a caller of app must stand one column left of it: %+v", n)
+	}
+	if v := view.cur.Load(); v.version == v0 || !strings.Contains(string(v.json), `"id":"queue"`) || !strings.Contains(string(v.json), `"found":true`) {
+		t.Fatalf("the page config must list the discovered nodes: %s", v.json)
+	}
+	select {
+	case ev := <-events:
+		if string(ev) != "event: config\ndata: "+view.cur.Load().version+"\n\n" {
+			t.Fatalf("event: %q", ev)
+		}
+	default:
+		t.Fatal("open pages must be told about the new config")
+	}
+	// The limit holds back a label with too many values.
+	edges = step(`dep_total{dep="cache",result="ok"} 7
+dep_total{dep="queue",result="error"} 1
+dep_total{dep="one-more",result="ok"} 1
+http_total{client="mobile"} 4`)
+	if cfg.byID["one-more"] != nil || len(edges) != 0 {
+		t.Fatalf("the fourth discovered node is over the limit: %+v", edges)
+	}
+
+	// A restart: the nodes come back from the file with their columns; a node nobody called for too long does not.
+	if err := cfg.saveFound(dir, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := ParseConfig([]byte(yml))
+	again.loadFound(dir, time.Hour, now)
+	if n := again.byID["cache"]; n == nil || n.Tier != 2 || again.dirty {
+		t.Fatalf("discovered nodes must survive a restart: %+v", n)
+	}
+	late, _ := ParseConfig([]byte(yml))
+	late.loadFound(dir, time.Hour, now.Add(2*time.Hour))
+	if len(late.found) != 0 {
+		t.Fatalf("stale discovered nodes must be dropped: %d", len(late.found))
+	}
+	// Without the discover section nothing changes: an unknown value is dropped.
+	plain, _ := ParseConfig([]byte(strings.Replace(yml, "discover: { limit: 3 }", "", 1)))
+	if plain.discover("cache", now) {
+		t.Fatal("discovery must be off by default")
+	}
+}
+
+// A map from rules alone: Prometheus, no nodes in the config. A discovered node named like a job gets
+// its replicas from the targets of that job.
+func TestDiscoverWithPrometheus(t *testing.T) {
+	var vec atomic.Value
+	prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var res []map[string]any
+		for _, s := range parseSamples([]byte(vec.Load().(string)), map[string]bool{"up": true, "mesh_total": true}) {
+			m := map[string]string{"__name__": s.name}
+			for k, v := range s.labels {
+				m[k] = v
+			}
+			res = append(res, map[string]any{"metric": m, "value": []any{1.0, fmt.Sprint(s.value)}})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"result": res}})
+	}))
+	defer prom.Close()
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+prometheus: { url: %q, every: 2s }
+discover: { targets: job }
+calls:
+  - { metric: mesh_total, from: $label.src, to: $label.dst, fail: { code: "5.." } }
+`, prom.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(cfg)
+	c.promSync = true
+	now := time.Unix(1_800_000_000, 0)
+	var nodes map[string]NodeState
+	var edges []Edge
+	poll := func(v string) {
+		vec.Store(v)
+		for i := 0; i < 2; i++ {
+			now = now.Add(time.Second)
+			nodes, edges = c.Tick(context.Background(), now)
+		}
+	}
+	base := `up{job="api",instance="a"} 1
+up{job="api",instance="b"} 0
+up{job="kubelet",instance="k"} 1
+`
+	poll(base + `mesh_total{job="mesh",instance="m",src="web",dst="api",code="200"} 10`)
+	poll(base + `mesh_total{job="mesh",instance="m",src="web",dst="api",code="200"} 14`)
+	if len(edges) != 1 || edges[0].From != "web" || edges[0].To != "api" || edges[0].OK != 2 {
+		t.Fatalf("calls between discovered nodes, spread over two frames: %+v", edges)
+	}
+	if cfg.byID["kubelet"] != nil {
+		t.Fatal("a target that takes part in no call is not a node")
+	}
+	poll(base + `mesh_total{job="mesh",instance="m",src="web",dst="api",code="200"} 14`)
+	if api := cfg.byID["api"]; api.Kind != "service" || nodes["api"] != (NodeState{Up: 1, Want: 2}) || api.Tier != 1 {
+		t.Fatalf("api has targets in Prometheus: one of two up: %+v %+v", api, nodes["api"])
+	}
+	if _, ok := nodes["web"]; ok || cfg.byID["web"].Kind != "external" {
+		t.Fatalf("web has no targets: a bare call end without a state: %+v", nodes)
+	}
+	// The targets are gone (the deployment was removed): the node is a bare call end again.
+	poll(`up{job="kubelet",instance="k"} 1`)
+	if api := cfg.byID["api"]; api.Kind != "external" {
+		t.Fatalf("api without targets: %+v", api)
 	}
 }

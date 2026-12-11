@@ -18,6 +18,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -86,19 +87,24 @@ func main() {
 	if err != nil {
 		log.Fatalf("history: %v", err)
 	}
-	var src Source = NewCollector(cfg)
+	var src Source
 	if *demo {
 		src = NewDemo(cfg)
+	} else {
+		cfg.loadFound(*dataDir, *retention, time.Now())
+		src = NewCollector(cfg)
 	}
 	hub := &Hub{subs: map[chan []byte]struct{}{}}
+	view := newView(cfg, *grafana, *demo)
+	found := &foundKeeper{dir: *dataDir, keep: *retention}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go run(ctx, cfg, src, store, hub)
+	go run(ctx, cfg, src, store, hub, view, found)
 
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           routes(cfg, store, hub, *grafana, *ancestors, *demo),
+		Handler:           routes(view, store, hub, *ancestors),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -113,8 +119,37 @@ func main() {
 	}
 }
 
+// foundKeeper rebuilds the page and saves discovered nodes when they change, not more often than every few
+// seconds: nodes tend to appear in bursts.
+type foundKeeper struct {
+	dir     string
+	keep    time.Duration
+	rebuilt time.Time
+	saved   time.Time
+}
+
+func (k *foundKeeper) step(cfg *Config, view *View, hub *Hub, now time.Time) {
+	if cfg.Discover == nil {
+		return
+	}
+	// Once in a while even without changes: "last seen" moves on and old nodes expire.
+	if (cfg.dirty && now.Sub(k.rebuilt) >= 5*time.Second) || now.Sub(k.saved) >= 10*time.Minute {
+		changed := cfg.dirty
+		cfg.dirty = false
+		if err := cfg.saveFound(k.dir, k.keep, now); err != nil {
+			log.Print(err)
+		}
+		k.saved = now
+		if changed || cfg.dirty {
+			cfg.dirty = false
+			k.rebuilt = now
+			hub.Event("config", view.rebuild())
+		}
+	}
+}
+
 // run is the main loop: one frame per tick.
-func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub) {
+func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub, view *View, found *foundKeeper) {
 	t := time.NewTicker(time.Duration(cfg.Tick))
 	defer t.Stop()
 	for {
@@ -123,6 +158,7 @@ func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub) {
 			return
 		case now := <-t.C:
 			nodes, edges := src.Tick(ctx, now)
+			found.step(cfg, view, hub, now)
 			fr, err := store.Append(now, nodes, edges)
 			if err != nil {
 				log.Printf("write frame: %v", err) // the live stream works without the disk
@@ -140,7 +176,16 @@ type Hub struct {
 	subs map[chan []byte]struct{}
 }
 
-func (h *Hub) Publish(b []byte) {
+// Publish sends a frame; Event sends a named event (a new config version).
+func (h *Hub) Publish(frame []byte) {
+	h.send(append(append([]byte("data: "), frame...), '\n', '\n'))
+}
+
+func (h *Hub) Event(name, data string) {
+	h.send([]byte("event: " + name + "\ndata: " + data + "\n\n"))
+}
+
+func (h *Hub) send(b []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for ch := range h.subs {
@@ -163,7 +208,42 @@ func (h *Hub) Subscribe() (chan []byte, func()) {
 	}
 }
 
-func routes(cfg *Config, store *Store, hub *Hub, grafana, ancestors string, demo bool) http.Handler {
+// View is what the page is built from: the nodes and the settings, as JSON with a version.
+// It is rebuilt when nodes are discovered; an open page reloads itself when the version differs.
+type View struct {
+	cfg     *Config
+	grafana string
+	demo    bool
+	static  fs.FS
+	files   []byte // hash of the UI files
+	cur     atomic.Pointer[viewData]
+}
+
+type viewData struct {
+	json    []byte
+	version string
+}
+
+func newView(cfg *Config, grafana string, demo bool) *View {
+	v := &View{cfg: cfg, grafana: grafana, demo: demo}
+	v.static, _ = fs.Sub(webFS, "web")
+	sum := sha256.New()
+	fs.WalkDir(v.static, ".", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			b, _ := fs.ReadFile(v.static, p)
+			sum.Write([]byte(p))
+			sum.Write(b)
+		}
+		return nil
+	})
+	v.files = sum.Sum(nil)
+	v.rebuild()
+	return v
+}
+
+// rebuild must run where the config is not being changed: at startup or in the main loop.
+func (v *View) rebuild() string {
+	cfg := v.cfg
 	type nodeView struct {
 		ID       string   `json:"id"`
 		Title    string   `json:"title"`
@@ -183,6 +263,7 @@ func routes(cfg *Config, store *Store, hub *Hub, grafana, ancestors string, demo
 			Unit string  `json:"unit,omitempty"`
 			Warn float64 `json:"warn,omitempty"`
 		} `json:"gauge,omitempty"`
+		Found bool `json:"found,omitempty"` // discovered from calls, not written in the config
 	}
 	view := struct {
 		Title   string     `json:"title,omitempty"`
@@ -193,40 +274,38 @@ func routes(cfg *Config, store *Store, hub *Hub, grafana, ancestors string, demo
 		Demo    bool       `json:"demo,omitempty"`
 		Nodes   []nodeView `json:"nodes"`
 		Version string     `json:"version"`
-	}{Title: cfg.Title, Lang: cfg.Lang, TickMS: time.Duration(cfg.Tick).Milliseconds(), Fade: cfg.Fade, Grafana: grafana, Demo: demo}
-	for i := range cfg.Nodes {
-		n := &cfg.Nodes[i]
-		v := nodeView{n.ID, n.Title, n.Note, n.Kind, n.Group, n.Tags, n.Tier, n.Replicas, n.Needs, n.Relay, cfg.slowUS(n), n.probed(), n.role != nil, nil}
+	}{Title: cfg.Title, Lang: cfg.Lang, TickMS: time.Duration(cfg.Tick).Milliseconds(), Fade: cfg.Fade, Grafana: v.grafana, Demo: v.demo, Nodes: []nodeView{}}
+	for _, n := range cfg.all() {
+		nv := nodeView{n.ID, n.Title, n.Note, n.Kind, n.Group, n.Tags, n.Tier, n.Replicas, n.Needs, n.Relay, cfg.slowUS(n), n.probed(), n.role != nil, nil, n.found}
 		if g := n.gauge; g != nil {
-			v.Gauge = &struct {
+			nv.Gauge = &struct {
 				Name string  `json:"name"`
 				Unit string  `json:"unit,omitempty"`
 				Warn float64 `json:"warn,omitempty"`
 			}{g.Name, g.Unit, g.Warn}
 		}
-		view.Nodes = append(view.Nodes, v)
+		view.Nodes = append(view.Nodes, nv)
 	}
-	static, _ := fs.Sub(webFS, "web")
-	// Version of the topology and the UI files: an open page reloads itself when it differs.
+	// Version of the topology and the UI files.
 	sum := sha256.New()
 	json.NewEncoder(sum).Encode(view)
-	fs.WalkDir(static, ".", func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
-			b, _ := fs.ReadFile(static, p)
-			sum.Write([]byte(p))
-			sum.Write(b)
-		}
-		return nil
-	})
+	sum.Write(v.files)
 	view.Version = hex.EncodeToString(sum.Sum(nil))[:16]
-	cfgJSON, _ := json.Marshal(view)
+	b, _ := json.Marshal(view)
+	v.cur.Store(&viewData{b, view.Version})
+	return view.Version
+}
+
+func routes(v *View, store *Store, hub *Hub, ancestors string) http.Handler {
+	tickMS := time.Duration(v.cfg.Tick).Milliseconds()
+	static := v.static
 
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(static))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Write(cfgJSON)
+		w.Write(v.cur.Load().json)
 	})
 	mux.HandleFunc("GET /api/history", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -239,9 +318,9 @@ func routes(cfg *Config, store *Store, hub *Hub, grafana, ancestors string, demo
 		if from <= 0 || from >= to {
 			from = to - 10*time.Minute.Milliseconds()
 		}
-		frames, used := store.Query(from, to, max(step, 0), view.TickMS)
+		frames, used := store.Query(from, to, max(step, 0), tickMS)
 		if used == 0 {
-			used = view.TickMS
+			used = tickMS
 		}
 		if frames == nil {
 			frames = []Frame{}
@@ -260,16 +339,14 @@ func routes(cfg *Config, store *Store, hub *Hub, grafana, ancestors string, demo
 		w.Header().Set("X-Accel-Buffering", "no")
 		ch, cancel := hub.Subscribe()
 		defer cancel()
-		w.Write([]byte("retry: 2000\n\nevent: config\ndata: " + view.Version + "\n\n"))
+		w.Write([]byte("retry: 2000\n\nevent: config\ndata: " + v.cur.Load().version + "\n\n"))
 		fl.Flush()
 		for {
 			select {
 			case <-r.Context().Done():
 				return
 			case b := <-ch:
-				w.Write([]byte("data: "))
 				w.Write(b)
-				w.Write([]byte("\n\n"))
 				fl.Flush()
 			}
 		}

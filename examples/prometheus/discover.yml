@@ -1,0 +1,16 @@
+# A map without a single node written by hand: the ends of calls become nodes.
+# docs/configuration.md, "Discovered nodes".
+title: shop
+prometheus:
+  url: http://prometheus.monitoring.svc:9090
+  every: 30s
+
+discover:
+  targets: job          # a discovered node named like a job gets its replicas from the targets of that job
+
+calls:
+  # OpenTelemetry service graph: both ends are in labels
+  - { metric: traces_service_graph_request_failed_total, from: $label.client, to: $label.server, as: fail }
+  - { metric: traces_service_graph_request_total, from: $label.client, to: $label.server, as: total }
+  # a counter of outgoing calls kept by the services themselves
+  - { metric: dep_calls_total, from: $label.job, to: $label.dep, fail: { result: error } }

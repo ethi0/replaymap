@@ -27,7 +27,7 @@ func (d *Demo) Tick(_ context.Context, _ time.Time) (map[string]NodeState, []Edg
 			d.down[id] = left - 1
 		}
 	}
-	if rand.IntN(25) == 0 {
+	if len(d.cfg.Nodes) > 0 && rand.IntN(25) == 0 {
 		n := d.cfg.Nodes[rand.IntN(len(d.cfg.Nodes))]
 		if n.Kind != "external" && d.down[n.ID] == 0 {
 			d.down[n.ID] = 6 + rand.IntN(12)

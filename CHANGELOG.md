@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 — 2026-12-11
+
+- Discovered nodes: with the `discover` section an end of a call that names no node becomes a node instead of
+  being dropped, so a map can start from the rules alone. With a Prometheus source and `discover.targets` such a
+  node gets its replicas from the targets named like it. Discovered nodes are placed by who calls whom, survive a
+  restart and are forgotten after the retention period.
+- An open page reloads itself when the set of nodes changes.
+- Prometheus is polled twice per `every`: with equal periods a whole interval of calls could go unseen.
+- A config without nodes is valid.
+
 ## 0.4.0 — 2026-12-11
 
 - Prometheus as the source: the `prometheus` section and `probe.prom` selectors read replicas, calls, gauges and

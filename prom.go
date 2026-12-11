@@ -144,11 +144,13 @@ func seriesKey(name string, labels map[string]string) string {
 }
 
 // promStart asks Prometheus in the background when the next poll is due; a frame never waits for the answer.
+// Whatever a poll brings is spread over a whole interval, see promSpread.
 func (c *Collector) promStart(now time.Time) {
 	every := time.Duration(c.cfg.Prometheus.Every)
 	c.promMu.Lock()
 	defer c.promMu.Unlock()
-	if c.promBusy || (!c.promAsked.IsZero() && now.Sub(c.promAsked) < every) {
+	// Twice per interval: with equal periods a poll could land just before a scrape every time and see nothing new.
+	if c.promBusy || (!c.promAsked.IsZero() && now.Sub(c.promAsked) < max(every/2, time.Second)) {
 		return
 	}
 	c.promBusy, c.promAsked = true, now
@@ -193,12 +195,25 @@ func (c *Collector) promTake(now time.Time) ([]probeResult, bool) {
 	series := map[key][]sample{}
 	up := map[key]bool{}
 	var order []key
+	targets := map[*Node]int{} // discovered node → targets Prometheus knows for it
+	byLabel := ""
+	if d := c.cfg.Discover; d != nil {
+		byLabel = d.Targets
+	}
 	for _, s := range poll.samples {
 		owner := c.orphan
 		for _, n := range c.promNodes {
 			if all(n.Probe.prom, s.labels) {
 				owner = n
 				break
+			}
+		}
+		if owner == c.orphan && byLabel != "" {
+			if n := c.cfg.byID[s.labels[byLabel]]; n != nil && n.found {
+				owner = n
+				if s.name == "up" {
+					targets[n]++
+				}
 			}
 		}
 		if owner == c.orphan && !c.want[s.name] {
@@ -216,6 +231,16 @@ func (c *Collector) promTake(now time.Time) ([]probeResult, bool) {
 			}
 		}
 		series[k] = append(series[k], s)
+	}
+	// A discovered node with targets is a service with replicas; without them it is a bare call end again.
+	for _, n := range c.cfg.found {
+		kind := "external"
+		if n.want, n.viaTargets = targets[n], targets[n] > 0; n.viaTargets {
+			kind = "service"
+		}
+		if n.Kind != kind {
+			n.Kind, c.cfg.dirty = kind, true
+		}
 	}
 	out := make([]probeResult, 0, len(order))
 	for _, k := range order {

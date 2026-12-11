@@ -25,8 +25,12 @@ type Config struct {
 	Roles      []Role           `yaml:"roles"`
 	Auth       map[string]*Auth `yaml:"auth"` // credentials and TLS for fetching metrics, by name
 	Prometheus *PromSource      `yaml:"prometheus"`
+	Discover   *Discover        `yaml:"discover"`
 
-	byID map[string]*Node
+	byID  map[string]*Node
+	found []*Node // discovered nodes; also in byID
+	dirty bool    // the set of nodes or their placement changed: the page has to be rebuilt
+	full  bool    // the discovery limit was reported
 }
 
 type Node struct {
@@ -46,6 +50,11 @@ type Node struct {
 
 	gauge *Gauge
 	role  *Role
+
+	found      bool  // discovered from a call, not written in the config
+	viaTargets bool  // discovered node that Prometheus knows targets for
+	want       int   // their number
+	seen       int64 // unix ms when a series naming a discovered node was last read
 }
 
 // Probe holds host:port[/path] addresses; a name resolves to all of its IPs, one replica each.
@@ -73,7 +82,10 @@ func (n *Node) probed() bool { return n.Kind == "external" && len(n.Probe.URL)+l
 func (p Probe) scraped() bool { return len(p.HTTP)+len(p.Scrape)+len(p.Prom) > 0 }
 
 // promLive reports whether Prometheus decides if the node is alive.
-func (n *Node) promLive() bool { return len(n.Probe.Prom) > 0 && len(n.Probe.TCP) == 0 }
+func (n *Node) promLive() bool { return n.fromProm() && len(n.Probe.TCP) == 0 }
+
+// fromProm reports whether the node's series come from Prometheus.
+func (n *Node) fromProm() bool { return len(n.Probe.Prom) > 0 || n.viaTargets }
 
 func (n *Node) upMetric() string {
 	if n.Probe.UpMetric != "" {
@@ -175,6 +187,17 @@ func ParseConfig(raw []byte) (*Config, error) {
 	if c.Prometheus != nil {
 		if err := c.Prometheus.validate(c); err != nil {
 			return nil, fmt.Errorf("prometheus: %w", err)
+		}
+	}
+	if d := c.Discover; d != nil {
+		if d.Targets != "" && c.Prometheus == nil {
+			return nil, fmt.Errorf("discover: targets needs the prometheus section")
+		}
+		if d.Limit == 0 {
+			d.Limit = 200
+		}
+		if d.Limit < 0 {
+			return nil, fmt.Errorf("discover: limit must be positive")
 		}
 	}
 	c.byID = map[string]*Node{}

@@ -54,7 +54,7 @@ function layout() {
     for (let i = 1; i < cols.length; i++) sweep(cols[i], cols[i - 1]);
     for (let i = cols.length - 2; i >= 0; i--) sweep(cols[i], cols[i + 1]);
   }
-  const tallest = Math.max(...cols.map(c => c.length));
+  const tallest = Math.max(1, ...cols.map(c => c.length));   // no nodes yet: discovery has not seen a call
   const compact = tallest > 9;
   NH = compact ? 30 : 44;
   const rowH = NH + (compact ? 10 : 24), colGap = 250, padX = 46, padY = 22;

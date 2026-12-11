@@ -97,6 +97,11 @@ Trade-offs against 2a: calls to things that send no traces (databases, external 
 seconds; with sampling the call counts are understated. A good combination is counters for the numbers and traces
 for latency — a rule may have only `latency:`.
 
+### 2d. No topology at all
+
+With `discover` in the config the ends of calls become nodes by themselves; together with a Prometheus source a
+map needs nothing but a few rules. See "Discovered nodes" in [configuration.md](configuration.md).
+
 ## 3. Checklist
 
 - [ ] either replaymap reads from Prometheus (`prometheus` section), or:
