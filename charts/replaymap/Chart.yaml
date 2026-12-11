@@ -3,8 +3,8 @@ name: replaymap
 description: A live map of calls between services, with seven days of replayable history
 type: application
 # The chart is released together with the application: both versions equal the release tag without the "v".
-version: 0.7.0
-appVersion: "0.7.0"
+version: 0.8.0
+appVersion: "0.8.0"
 kubeVersion: ">=1.23.0-0"
 home: https://github.com/ethi0/replaymap
 sources:

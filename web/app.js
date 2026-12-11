@@ -184,7 +184,9 @@ function ensureEdge(key) {
 }
 
 /* ---------- frames → snapshots ---------- */
-function nextSnap(prev, f) {
+// A hole in the history: replaymap was not running (or could not write) for longer than a couple of frames.
+const gapBefore = (prev, f, step) => prev && f.t - prev.t > Math.max(step * 2.5, 3000) ? f.t - prev.t : 0;
+function nextSnap(prev, f, step) {
   let nodes, edges;
   if (f.k || !prev) {
     nodes = {}; edges = {};
@@ -196,18 +198,18 @@ function nextSnap(prev, f) {
   let ok = 0, fail = 0, down = 0;
   (f.e || []).forEach(e => { edges[e[0] + '>' + e[1]] = { t: f.t, ok: e[2], fail: e[3], us: e[4] || 0 }; ok += e[2]; fail += e[3]; });
   for (const id in nodes) if (!nodes[id].x && nodes[id].u === 0 && byId[id]) down++;
-  return { t: f.t, nodes, edges, ok, fail, down };
+  return { t: f.t, nodes, edges, ok, fail, down, gap: gapBefore(prev, f, step) };
 }
 function makeBuf(frames, step) {
   const snaps = [];
-  frames.forEach((f, i) => snaps.push(nextSnap(snaps[i - 1], f)));
+  frames.forEach((f, i) => snaps.push(nextSnap(snaps[i - 1], f, step)));
   return { frames, snaps, step };
 }
 function appendLive(f) {
   const n = live.frames.length;
   if (n && f.t <= live.frames[n - 1].t) return;
   live.frames.push(f);
-  live.snaps.push(nextSnap(live.snaps[n - 1], f));
+  live.snaps.push(nextSnap(live.snaps[n - 1], f, live.step));
   let trimmed = false;
   if (live.frames.length > LIVE_CAP) { live.frames.shift(); live.snaps.shift(); trimmed = true; }
   if (view !== live) return;
@@ -346,6 +348,7 @@ function renderLog() {
   for (let i = idx; i >= 0 && i > idx - 900 && out.length < 12; i--) {
     const f = F[i], prev = SN[i - 1];
     if (!prev) break;
+    if (SN[i].gap) out.push([f.t, 'c-warn', t('gap', fmtSpan(SN[i].gap))]);
     (f.e || []).forEach(e => {
       const key = e[0] + '>' + e[1];
       if (e[3] > 0) out.push([f.t, 'c-fail', `${e[0]} → ${e[1]} · ` + (e[2] ? t('failuresOf', e[3], e[2] + e[3]) : t('failures', e[3]))]);
@@ -434,6 +437,15 @@ function drawStrip() {
     }
     if (s.down) { ctx.fillStyle = col('--fail'); ctx.fillRect(x, hh - 3, Math.max(1, bw), 3); }
   });
+  // A hole in the history: a dashed line between the two frames around it.
+  ctx.strokeStyle = col('--warn');
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([3, 3]);
+  SN.forEach((s, i) => {
+    if (!s.gap) return;
+    ctx.beginPath(); ctx.moveTo(i * bw, 0); ctx.lineTo(i * bw, hh); ctx.stroke();
+  });
+  ctx.setLineDash([]);
   ctx.fillStyle = col('--fg');
   ctx.fillRect(Math.round((idx + 0.5) * bw), 0, 1.5, hh);
 }
@@ -478,7 +490,7 @@ function updateTransport() {
   const n = view.snaps.length, S = view.snaps[idx], m = $('#mode');
   $('#scrub').max = Math.max(0, n - 1);
   $('#scrub').value = Math.max(0, idx);
-  $('#count').textContent = S ? `${fmtT(S.t)} · ${t('frameOf', idx + 1, n)}` : t('noFrames');
+  $('#count').textContent = S ? `${fmtT(S.t)} · ${t('frameOf', idx + 1, n)}` + (S.gap ? ' · ' + t('gap', fmtSpan(S.gap)) : '') : t('noFrames');
   $('#play').textContent = mode === 'paused' ? t('play') : t('pause');
   $('#golive').hidden = view === live && mode === 'follow';
   $('#zoom').hidden = !(S && view.step > cfg.tick_ms);

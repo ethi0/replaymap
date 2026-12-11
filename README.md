@@ -90,6 +90,9 @@ A node with a role (`roles` in the config: primary / standby, read from a metric
 
 A paused map can be sent as a link: the address bar follows the frame, the window and the selection.
 
+A hole in the history — replaymap was not running — is a dashed amber line on the activity strip and an event in
+the log ("no frames for 5 min before this one"); frames around it are not silently glued together.
+
 Below the graph: the activity strip (bar height — number of calls, red part — failures, red line at the bottom —
 some node is down) and the scrubber. Keys: space — pause, ←/→ — one frame.
 

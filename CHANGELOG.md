@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0 — 2026-12-11
+
+- Holes in the history are shown: where frames are missing for longer than a few frames, the activity strip has a
+  dashed amber line, the event log says for how long, and so does the frame counter on the frame after the hole.
+
 ## 0.7.0 — 2026-12-11
 
 - A link to a moment: while the map is paused the address of the page carries the frame (`at`), the history window
