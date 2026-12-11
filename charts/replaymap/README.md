@@ -1,0 +1,85 @@
+# replaymap Helm chart
+
+[replaymap](https://github.com/ethi0/replaymap) is a live map of calls between services and stores, with seven days
+of replayable history. The chart installs one instance: a StatefulSet with a volume for history, a ConfigMap with
+the topology, a Service and, optionally, an Ingress.
+
+## Install
+
+Look at the map with made-up traffic first:
+
+```bash
+helm install replaymap oci://ghcr.io/ethi0/charts/replaymap -n monitoring --create-namespace --set demo=true
+kubectl -n monitoring port-forward svc/replaymap 9120:9120      # http://localhost:9120
+```
+
+Then write your topology ([configuration reference](https://github.com/ethi0/replaymap/blob/master/docs/configuration.md))
+and install with it:
+
+```bash
+helm upgrade --install replaymap oci://ghcr.io/ethi0/charts/replaymap -n monitoring --create-namespace \
+  --set-file config=replaymap.yml
+```
+
+Check the file before installing: `docker run --rm -v "$PWD/replaymap.yml:/replaymap.yml:ro" ethi0/replaymap -config /replaymap.yml -check`.
+A mistake in it is a startup error: the pod does not start and `kubectl logs` names the line.
+
+What the cluster has to provide — headless Services for replica counts, reachable metrics ports — is described in
+[docs/kubernetes.md](https://github.com/ethi0/replaymap/blob/master/docs/kubernetes.md).
+
+## Values
+
+| Value | Default | |
+|---|---|---|
+| `config` | a small example | contents of `replaymap.yml` as a string (`--set-file config=...`); a change restarts the pod |
+| `existingConfigMap` | `""` | use a ConfigMap you manage yourself (key `replaymap.yml`) instead of `config`; restart the pod yourself after changing it |
+| `demo` | `false` | made-up traffic instead of polling |
+| `retention` | `168h` | how long history is kept |
+| `forget` | `24h` | silence after which a link disappears from the graph |
+| `grafanaUrl` | `""` | "Grafana ↗" link in the page header |
+| `frameAncestors` | `""` | who may embed the page in an iframe (CSP `frame-ancestors`); empty — the same origin only |
+| `extraArgs`, `extraEnv` | `[]` | extra command-line arguments and environment variables |
+| `image.repository` | `docker.io/ethi0/replaymap` | |
+| `image.tag` | chart's `appVersion` | |
+| `image.digest` | `""` | pin the image by digest; the tag is ignored then |
+| `image.pullPolicy` | `IfNotPresent` | |
+| `imagePullSecrets` | `[]` | |
+| `persistence.enabled` | `true` | keep history on a volume; `false` — `emptyDir`, history is lost on restart |
+| `persistence.size` | `2Gi` | plenty for a week of a system with tens of nodes |
+| `persistence.storageClass` | `""` | empty — the cluster's default |
+| `persistence.accessModes` | `[ReadWriteOnce]` | |
+| `persistence.annotations` | `{}` | |
+| `persistence.existingClaim` | `""` | use an existing PersistentVolumeClaim |
+| `service.type` | `ClusterIP` | |
+| `service.port` | `9120` | |
+| `service.annotations` | `{}` | |
+| `ingress.enabled` | `false` | |
+| `ingress.className` | `""` | |
+| `ingress.annotations` | `{}` | |
+| `ingress.hosts` | `[]` | host names; replaymap is served from the root of each |
+| `ingress.tls` | `[]` | |
+| `resources` | 50m / 64Mi requested, 256Mi limit | |
+| `podSecurityContext`, `securityContext` | non-root 65534, read-only root filesystem, no capabilities | |
+| `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `priorityClassName` | empty | |
+| `nameOverride`, `fullnameOverride` | `""` | |
+
+## Good to know
+
+- **No login.** Keep the Service `ClusterIP` and publish the map only behind authentication (oauth2-proxy, the
+  ingress controller's basic auth), or use `port-forward`.
+- **Root of a host name only.** A path prefix (`/replaymap/`) is not supported.
+- **The live stream is SSE** and needs response buffering off. For ingress-nginx:
+
+  ```yaml
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    hosts: [replaymap.example.com]
+  ```
+
+- **One instance.** History lives on its disk, so the chart has no `replicaCount`.
+- **The volume outlives the release.** `helm uninstall` leaves the PersistentVolumeClaim `data-<name>-0`; delete it
+  yourself if the history is not needed.
+- **Versions.** The chart is released together with replaymap: chart version = application version.

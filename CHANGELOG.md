@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0 — 2026-12-11
+
+- Helm chart: `oci://ghcr.io/ethi0/charts/replaymap` ([charts/replaymap](charts/replaymap)). The chart is released
+  together with replaymap and carries the same version.
+
 ## 0.1.1 — 2026-12-10
 
 - `-version` flag; the version is printed at startup.

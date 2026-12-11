@@ -1,4 +1,4 @@
-# Formatting, vet, tests (collector, history, config parsing — the shipped example configs included).
+# Formatting, vet, tests (collector, history, config parsing — the shipped example configs included); the Helm chart.
 name: ci
 on:
   push:
@@ -19,3 +19,19 @@ jobs:
       - run: go test ./...
       - run: go run . -config replaymap.example.yml -check
       - run: go run . -config examples/otel/replaymap.yml -check
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: helm lint --strict charts/replaymap
+      - name: Render with everything switched on
+        run: |
+          helm template replaymap charts/replaymap --set ingress.enabled=true --set 'ingress.hosts[0]=replaymap.example.com' > /dev/null
+          helm template replaymap charts/replaymap --set persistence.enabled=false --set existingConfigMap=topology > /dev/null
+      - name: The default config of the chart is a valid replaymap.yml
+        run: |
+          helm template replaymap charts/replaymap -s templates/configmap.yaml | yq '.data["replaymap.yml"]' > "$RUNNER_TEMP/replaymap.yml"
+          go run . -config "$RUNNER_TEMP/replaymap.yml" -check

@@ -1,4 +1,5 @@
 # replaymap in Kubernetes: topology in a ConfigMap, one replica with a volume for history, a ClusterIP Service.
+# Plain manifests for those who do not use Helm (the chart is in charts/replaymap).
 # Adapt the image, the storage class and the topology; see docs/kubernetes.md.
 apiVersion: v1
 kind: ConfigMap
@@ -36,7 +37,7 @@ spec:
         fsGroup: 65534
       containers:
         - name: replaymap
-          image: ethi0/replaymap:0.1.1
+          image: ethi0/replaymap:0.2.0
           args: ["-config", "/etc/replaymap/replaymap.yml", "-data", "/data"]
           ports:
             - { name: http, containerPort: 9120 }

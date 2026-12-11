@@ -1,0 +1,108 @@
+# Values of the replaymap chart. The topology (`config`) is the only thing you have to write yourself;
+# docs/kubernetes.md in the repository explains what the cluster has to provide.
+
+image:
+  repository: docker.io/ethi0/replaymap
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Pins the image by digest (sha256:...); the tag is ignored then.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The contents of replaymap.yml: nodes of the graph and the rules that turn counters into calls
+# (docs/configuration.md). A multi-line string;
+# `--set-file config=replaymap.yml` takes it from a file. A change of the config restarts the pod.
+#
+# The default is a small example; it draws a map, but its addresses do not exist in your cluster.
+# Replace it, or set `demo: true` to see the example with made-up traffic.
+config: |
+  title: my cluster
+  nodes:
+    - { id: clients, kind: external, tier: 0, needs: [api] }
+    # api-pods is a headless Service: it resolves to pod IPs, every pod is one replica
+    - { id: api, kind: service, tier: 1, replicas: 2, probe: { http: ["api-pods.shop.svc:8080/metrics"] }, needs: [postgres] }
+    - { id: postgres, kind: store, tier: 2, probe: { tcp: ["postgres.shop.svc:5432"] } }
+  calls:
+    - { metric: http_requests_total, from: clients, skip: { route: "/healthz|/metrics" }, fail: { status: "5.." } }
+    - { metric: dep_calls_total, to: $label.dep, fail: { result: error } }
+
+# Use a ConfigMap that already exists instead of `config`. It must have the key `replaymap.yml`.
+# The pod is not restarted when such a ConfigMap changes: `kubectl rollout restart statefulset/<name>`.
+existingConfigMap: ""
+
+# Made-up traffic instead of polling: a way to look at the map before the topology is written.
+demo: false
+
+# How long history is kept (Go duration). Size `persistence.size` accordingly.
+retention: 168h
+# Silence after which a link disappears from the graph.
+forget: 24h
+# "Grafana ↗" link in the page header; empty — no link.
+grafanaUrl: ""
+# Who may embed the page in an iframe (CSP frame-ancestors), for example "'self' https://grafana.example.com".
+frameAncestors: ""
+
+# Extra command-line arguments and environment variables of the container.
+extraArgs: []
+extraEnv: []
+
+# History and the links replaymap has seen. Without a volume replaymap works, but both are lost on restart.
+persistence:
+  enabled: true
+  size: 2Gi
+  # Empty — the cluster's default storage class.
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  annotations: {}
+  # Use a PersistentVolumeClaim that already exists instead of creating one.
+  existingClaim: ""
+
+service:
+  type: ClusterIP
+  port: 9120
+  annotations: {}
+
+# replaymap has no login: publish it only behind authentication (oauth2-proxy, the controller's basic auth).
+# It must be served from the root of a host name — a path prefix is not supported. The live stream is SSE and
+# needs response buffering off; for ingress-nginx: nginx.ingress.kubernetes.io/proxy-buffering: "off".
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  #  - replaymap.example.com
+  tls: []
+  #  - secretName: replaymap-tls
+  #    hosts: [replaymap.example.com]
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# The image runs as nobody (65534) on a read-only root filesystem and writes to /data only.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65534
+  runAsGroup: 65534
+  fsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""

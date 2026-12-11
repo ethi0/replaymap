@@ -32,6 +32,13 @@ docker run --rm -p 9120:9120 -v "$PWD/replaymap.example.yml:/replaymap.yml:ro" \
   ethi0/replaymap -config /replaymap.yml -demo
 ```
 
+In Kubernetes, with the [Helm chart](charts/replaymap):
+
+```bash
+helm install replaymap oci://ghcr.io/ethi0/charts/replaymap --set demo=true
+kubectl port-forward svc/replaymap 9120:9120      # http://localhost:9120
+```
+
 A map built from traces (replaymap + OpenTelemetry Collector + a trace generator):
 
 ```bash
@@ -45,7 +52,7 @@ cd examples/otel && docker compose up --build  # http://localhost:9120
 | [docs/integration.md](docs/integration.md) | **start here**: what your infrastructure has to provide for replaymap to see it |
 | [docs/configuration.md](docs/configuration.md) | `replaymap.yml` reference: nodes, probes, rules; flags and environment variables |
 | [docs/opentelemetry.md](docs/opentelemetry.md) | calls and latency from traces through an OpenTelemetry Collector |
-| [docs/kubernetes.md](docs/kubernetes.md) | running in Kubernetes; manifests in `examples/kubernetes/` |
+| [docs/kubernetes.md](docs/kubernetes.md) | running in Kubernetes: the Helm chart, what to prepare in the cluster |
 | [docs/api.md](docs/api.md) | HTTP API and the frame format; embedding into Grafana |
 
 ## Reading the graph
@@ -85,7 +92,6 @@ so a short outage is not lost. "Detail ±5 min" opens ten minutes around the cur
 - **No Prometheus API source.** replaymap scrapes endpoints directly; it cannot yet query an existing Prometheus.
 - **No per-request chains.** replaymap shows edges ("api called redis 14 times, p95 1.2 ms"), not "this request caused
   that one". That needs a trace store (Tempo, Jaeger).
-- **No Helm chart.** Plain manifests in `examples/kubernetes/`.
 - **Topology is written by hand.** A label value that matches no node id is dropped, not turned into a node.
 - **One instance.** History lives on its disk.
 

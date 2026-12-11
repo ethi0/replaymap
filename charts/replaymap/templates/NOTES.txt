@@ -1,0 +1,26 @@
+replaymap {{ .Chart.AppVersion }} is installed as {{ include "replaymap.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+{{- if .Values.ingress.enabled }}
+
+Open:
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ . }}
+{{- end }}
+{{- else }}
+
+Open the map:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "replaymap.fullname" . }} 9120:{{ .Values.service.port }}
+  http://localhost:9120
+{{- end }}
+{{- if .Values.demo }}
+
+Demo mode is on: the traffic on the map is made up. Write your topology into `config` and set `demo: false`.
+{{- end }}
+{{- if not .Values.persistence.enabled }}
+
+Persistence is off: history and known links are lost when the pod restarts.
+{{- end }}
+
+replaymap has no login: do not expose it without authentication in front.
+What the cluster has to provide (headless Services, open metrics ports):
+  https://github.com/ethi0/replaymap/blob/master/docs/kubernetes.md

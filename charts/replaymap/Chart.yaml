@@ -1,0 +1,22 @@
+apiVersion: v2
+name: replaymap
+description: A live map of calls between services, with seven days of replayable history
+type: application
+# The chart is released together with the application: both versions equal the release tag without the "v".
+version: 0.2.0
+appVersion: "0.2.0"
+kubeVersion: ">=1.23.0-0"
+home: https://github.com/ethi0/replaymap
+sources:
+  - https://github.com/ethi0/replaymap
+keywords:
+  - observability
+  - monitoring
+  - service-map
+  - prometheus
+  - opentelemetry
+maintainers:
+  - name: ethi0
+    url: https://github.com/ethi0
+annotations:
+  artifacthub.io/license: Apache-2.0

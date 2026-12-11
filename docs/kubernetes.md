@@ -1,21 +1,40 @@
 # Running in Kubernetes
 
-Manifests: [`examples/kubernetes/replaymap.yaml`](../examples/kubernetes/replaymap.yaml) — a ConfigMap with the topology, a
-StatefulSet with one replica and a volume for history, a Service. They are an example to adapt (namespace, image,
-storage class). Checked on a single-node cluster (Docker Desktop, Kubernetes 1.34): replica counts through a headless Service follow
-scaling, history on the volume survives a pod restart. Not checked: NetworkPolicies, Ingress, multi-node clusters.
+## Helm chart
+
+The chart [`charts/replaymap`](../charts/replaymap) installs a ConfigMap with the topology, a StatefulSet with one
+replica and a volume for history, a Service and, optionally, an Ingress. Its values are listed in the
+[chart's README](../charts/replaymap/README.md).
+
+```bash
+# made-up traffic, to look at the map
+helm install replaymap oci://ghcr.io/ethi0/charts/replaymap -n monitoring --create-namespace --set demo=true
+kubectl -n monitoring port-forward svc/replaymap 9120:9120      # http://localhost:9120
+
+# your topology
+helm upgrade --install replaymap oci://ghcr.io/ethi0/charts/replaymap -n monitoring --create-namespace \
+  --set-file config=replaymap.yml
+```
+
+Checked on a single-node cluster (Docker Desktop, Kubernetes 1.34): replica counts through a headless Service follow
+scaling, history on the volume survives a pod restart, a changed config restarts the pod. Not checked:
+NetworkPolicies, a real Ingress controller, multi-node clusters.
+
+## Plain manifests
+
+Without Helm: [`examples/kubernetes/replaymap.yaml`](../examples/kubernetes/replaymap.yaml) — the same objects as an
+example to adapt (namespace, image, storage class).
 
 ```bash
 kubectl create namespace monitoring
 kubectl -n monitoring apply -f examples/kubernetes/replaymap.yaml
-kubectl -n monitoring port-forward svc/replaymap 9120:9120      # http://localhost:9120
 ```
 
-The manifests use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To run your own build, push it
-to a registry the cluster can pull from and set it in the StatefulSet:
+Both use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To run your own build, push it to a
+registry the cluster can pull from and set it in `image.repository` and `image.tag` (or in the StatefulSet):
 
 ```bash
-docker build -t registry.example.com/tools/replaymap:0.1.0 . && docker push registry.example.com/tools/replaymap:0.1.0
+docker build -t registry.example.com/tools/replaymap:0.2.0 . && docker push registry.example.com/tools/replaymap:0.2.0
 ```
 
 ## What to prepare in the cluster
@@ -60,8 +79,9 @@ ingress-nginx: `nginx.ingress.kubernetes.io/proxy-buffering: "off"`.
 **Storage.** One replica, `ReadWriteOnce`, 2 Gi is plenty for a week of a system with tens of nodes. Without a
 volume replaymap works, but history and known links are lost on restart.
 
-**Config changes.** replaymap reads the config at startup:
-`kubectl -n monitoring rollout restart statefulset/replaymap` after editing the ConfigMap.
+**Config changes.** replaymap reads the config at startup. The chart restarts the pod when `config` changes; with
+plain manifests or `existingConfigMap` do it yourself after editing the ConfigMap:
+`kubectl -n monitoring rollout restart statefulset/replaymap`.
 
 **Traces.** To build the map from traces, run an OpenTelemetry Collector (contrib) in the cluster with the config
 from [`examples/otel/otel-collector.yml`](../examples/otel/otel-collector.yml) and probe its metrics port — see
