@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.1 — 2026-12-12
+
+- Fixed: a series missing from one answer (an exporter that answered in part, a series Prometheus dropped for
+  one poll) was counted from zero when it came back — its whole value became the calls of one frame. Its last
+  value is now remembered for an hour.
+- Fixed: when the history file could not be created, live frames carried no node states. Frames are now whole
+  without the disk, each of them a key frame, and the write error is logged once a minute instead of every frame.
+- The release process is in the repository: `scripts/release.sh`, described in `CONTRIBUTING.md`. Issue templates.
+
 ## 0.10.0 — 2026-12-11
 
 - `/metrics`: replaymap's own metrics — frames, reading of nodes and of the Prometheus API, history on the disk,

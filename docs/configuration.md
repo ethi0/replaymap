@@ -212,7 +212,8 @@ calls:
 - Histogram bounds are expected in seconds (the Prometheus convention). Latency is the 95th percentile of the calls
   of one frame, estimated the way `histogram_quantile` does it, so its precision is the bucket width.
 - The first poll of a replica only remembers the values. A counter that went down is counted from zero (the process
-  restarted).
+  restarted), and so is a series seen for the first time. A series that is missing from an answer and comes back
+  within an hour continues from its last value.
 - A `$label` value that is neither a node id nor an `alias` key is dropped — or becomes a node when `discover`
   is on.
 

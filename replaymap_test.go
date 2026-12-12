@@ -1226,3 +1226,153 @@ nodes:
 		t.Error("a reload must drop the per-node series and be counted")
 	}
 }
+
+// A series that is missing from one answer and comes back is not a counter that started from zero:
+// only what was added since counts. Both sources.
+func TestSeriesMissingFromOneAnswer(t *testing.T) {
+	sum := func(edges []Edge) (n int64) {
+		for _, e := range edges {
+			n += e.OK + e.Fail
+		}
+		return
+	}
+	var body atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, body.Load().(string)) }))
+	defer srv.Close()
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+nodes:
+  - { id: api, kind: service, probe: { http: ["%s/metrics"] } }
+  - { id: db, kind: external }
+  - { id: cache, kind: external }
+calls:
+  - { metric: dep_total, to: $label.dep }
+`, strings.TrimPrefix(srv.URL, "http://"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCollector(cfg)
+	now := time.Unix(1_800_000_000, 0)
+	step := func(v string, d time.Duration) int64 {
+		body.Store(v)
+		now = now.Add(d)
+		_, e := c.Tick(context.Background(), now)
+		return sum(e)
+	}
+	total := int64(0)
+	for _, v := range []string{
+		`dep_total{dep="db"} 100000`,
+		`dep_total{dep="db"} 100003`,
+		`other 1`, // the exporter answered without the series
+		`dep_total{dep="db"} 100005`,
+		"dep_total{dep=\"db\"} 100005\ndep_total{dep=\"cache\"} 2", // a series never seen before starts from zero
+		`dep_total{dep="db"} 4`, // a restart: the counter began again
+	} {
+		total += step(v, time.Second)
+	}
+	if total != 5+2+4 {
+		t.Fatalf("calls counted: %d, want 11", total)
+	}
+	// Gone for longer than seriesKeep with the replica alive: forgotten, so the map does not grow without end.
+	step(`other 1`, time.Second)
+	if n := len(c.reps["api"]); n != 1 {
+		t.Fatalf("replicas: %d", n)
+	}
+	for _, rep := range c.reps["api"] {
+		if len(rep.series) != 2 {
+			t.Fatalf("both series must still be remembered, got %d", len(rep.series))
+		}
+	}
+	// Answers keep coming, the series do not: after seriesKeep they are forgotten.
+	for i := 0; i < 3; i++ {
+		step(`other 1`, seriesKeep/2)
+	}
+	for _, rep := range c.reps["api"] {
+		if len(rep.series) != 0 {
+			t.Fatalf("series gone for over %s must be forgotten, %d left", seriesKeep, len(rep.series))
+		}
+	}
+
+	// Prometheus as the source: the target is up, one of its series is missing from one poll.
+	var vec atomic.Value
+	prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var res []map[string]any
+		for _, s := range parseSamples([]byte(vec.Load().(string)), map[string]bool{"up": true, "dep_total": true}) {
+			m := map[string]string{"__name__": s.name}
+			for k, v := range s.labels {
+				m[k] = v
+			}
+			res = append(res, map[string]any{"metric": m, "value": []any{1.0, fmt.Sprint(s.value)}})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"result": res}})
+	}))
+	defer prom.Close()
+	pcfg, err := ParseConfig([]byte(fmt.Sprintf(`
+prometheus: { url: %q, every: 2s }
+nodes:
+  - { id: api, kind: service, probe: { prom: { job: api } } }
+  - { id: db, kind: external }
+calls:
+  - { metric: dep_total, to: $label.dep }
+`, prom.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := NewCollector(pcfg)
+	pc.promSync = true
+	total = 0
+	const up = "up{job=\"api\",instance=\"a\"} 1\n"
+	for _, v := range []string{
+		up + `dep_total{job="api",instance="a",dep="db"} 100000`,
+		up + `dep_total{job="api",instance="a",dep="db"} 100010`,
+		up, // the series is stale for one poll
+		up + `dep_total{job="api",instance="a",dep="db"} 100015`,
+		up + `dep_total{job="api",instance="a",dep="db"} 100015`,
+	} {
+		vec.Store(v)
+		for i := 0; i < 4; i++ {
+			now = now.Add(time.Second)
+			_, e := pc.Tick(context.Background(), now)
+			total += sum(e)
+		}
+	}
+	if total != 15 {
+		t.Fatalf("Prometheus source, calls counted: %d, want 15", total)
+	}
+}
+
+// The history file cannot be created: frames still carry the state, each of them whole, and writing
+// resumes when the directory is back.
+func TestFramesWithoutDisk(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root writes to a read-only directory")
+	}
+	dir := t.TempDir()
+	store, err := OpenStore(dir, time.Hour, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	os.Chmod(dir, 0o500)
+	defer os.Chmod(dir, 0o700)
+	fr, err := store.Append(now, map[string]NodeState{"a": {Up: 1, Want: 1}}, []Edge{{From: "a", To: "b", OK: 3}})
+	if err == nil {
+		t.Fatal("the directory is read-only, an error is expected")
+	}
+	if !fr.Key || fr.Nodes["a"].Up != 1 || len(fr.Edges) != 1 {
+		t.Fatalf("the frame must be whole without the disk: %+v", fr)
+	}
+	// The next one too: nothing on the disk to catch a new page up, so every frame carries the state and the known links.
+	fr, err = store.Append(now.Add(time.Second), map[string]NodeState{"a": {Up: 0, Want: 1}}, nil)
+	if err == nil || !fr.Key || fr.Nodes["a"].Up != 0 || len(fr.Seen) != 1 {
+		t.Fatalf("second frame without the disk: err=%v %+v", err, fr)
+	}
+	os.Chmod(dir, 0o700)
+	fr, err = store.Append(now.Add(2*time.Second), map[string]NodeState{"a": {Up: 1, Want: 1}}, nil)
+	if err != nil || !fr.Key {
+		t.Fatalf("writing must resume with a key frame: err=%v key=%v", err, fr.Key)
+	}
+	frames, _ := store.Query(now.Add(-time.Minute).UnixMilli(), now.Add(time.Minute).UnixMilli(), 0, 1000)
+	if len(frames) != 1 || frames[0].Nodes["a"].Up != 1 {
+		t.Fatalf("history after the disk is back: %d frames", len(frames))
+	}
+}

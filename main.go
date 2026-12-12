@@ -225,6 +225,10 @@ func under(base string, h http.Handler) http.Handler {
 func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub, view *View, found *foundKeeper, source func(*Config) Source, reload <-chan *Config) {
 	t := time.NewTicker(time.Duration(cfg.Tick))
 	defer t.Stop()
+	var (
+		writeErr   string // the last history write error, logged once a minute while it lasts
+		writeErrAt time.Time
+	)
 	for {
 		select {
 		case <-ctx.Done():
@@ -247,9 +251,12 @@ func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub, v
 			stats.frame(cfg, nodes, now, time.Since(now))
 			found.step(cfg, view, hub, now)
 			fr, err := store.Append(now, nodes, edges)
-			if err != nil {
+			if err != nil { // the live stream works without the disk
 				stats.writeErrs.Add(1)
-				log.Printf("write frame: %v", err) // the live stream works without the disk
+				if msg := err.Error(); msg != writeErr || now.Sub(writeErrAt) >= time.Minute {
+					writeErr, writeErrAt = msg, now
+					log.Printf("write frame: %v", err)
+				}
 			}
 			if b, err := json.Marshal(fr); err == nil {
 				hub.Publish(b)

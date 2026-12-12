@@ -1,6 +1,8 @@
 # Contributing
 
-Issues and pull requests are welcome.
+Issues and pull requests are welcome. Bugs and requests live in
+[GitHub Issues](https://github.com/ethi0/replaymap/issues); vulnerabilities go the private way described in
+[SECURITY.md](SECURITY.md).
 
 - **Bugs:** say what you ran (version, config or a cut-down copy of it), what you expected and what you saw.
 - **Features:** open an issue first so we can agree on the shape before you write code.
@@ -17,5 +19,21 @@ The project has no build step for the UI and one Go dependency (`yaml.v3`). Plea
 strong reason: no frontend frameworks, no extra services.
 
 Code comments are short and say only what the code does not. User-facing behaviour is documented in `docs/`.
+
+## Releasing
+
+A release is a `v*` tag on `master`. The tag makes `.github/workflows/release.yml` build the image for amd64 and
+arm64, push it to Docker Hub as `ethi0/replaymap:<version>` and `latest`, and then push the Helm chart to
+`oci://ghcr.io/ethi0/charts/replaymap`. The image, the chart and the tag carry one version.
+
+1. Set `version` and `appVersion` in `charts/replaymap/Chart.yaml`, and the image tag in
+   `examples/kubernetes/replaymap.yaml` and `docs/kubernetes.md`.
+2. Add `## <version> — <date>` to `CHANGELOG.md`: what a user will notice, not what changed in the code.
+3. Commit to `master`.
+4. Run `scripts/release.sh <version>`. It refuses to go on when the versions do not match or the tree is dirty,
+   runs the checks, pushes, waits for CI to be green on that commit, tags, and waits until the image and the chart
+   can be pulled anonymously.
+
+A tag is never moved or reused: a mistake in a release is fixed by the next patch version.
 
 By contributing you agree that your work is licensed under the [Apache License 2.0](LICENSE).

@@ -1,0 +1,30 @@
+name: Bug
+description: The map shows something wrong, or replaymap does not work as documented
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The corner of the page header, or `replaymap -version`. How it runs — binary, Docker, Helm chart.
+      placeholder: 0.10.1, Helm chart
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Config
+      description: "`replaymap.yml` or the part that matters. Remove host names and anything else you do not want public."
+      render: yaml
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Lines of the replaymap log around the problem, if there are any.
+      render: text

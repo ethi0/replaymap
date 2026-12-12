@@ -169,10 +169,11 @@ func (s *Store) Append(now time.Time, nodes map[string]NodeState, edges []Edge) 
 	defer s.mu.Unlock()
 	seg := now.UTC().Format(segLayout)
 	fr := Frame{T: now.UnixMilli(), Edges: edges}
+	// The frame is built and the state moves on whether or not the disk takes it: the live stream must not
+	// depend on the history. Without a file every frame is a key frame, so a page that opens gets the state.
+	var fileErr error
 	if s.f == nil || seg != s.seg {
-		if err := s.rotate(seg, now); err != nil {
-			return fr, err
-		}
+		fileErr = s.rotate(seg, now)
 		fr.Key = true
 	}
 	if fr.Key || s.sinceKey >= keyEvery {
@@ -194,6 +195,9 @@ func (s *Store) Append(now time.Time, nodes map[string]NodeState, edges []Edge) 
 		s.sinceKey++
 	}
 	s.st.Apply(fr)
+	if fileErr != nil {
+		return fr, fileErr
+	}
 	line, err := json.Marshal(fr)
 	if err != nil {
 		return fr, err

@@ -82,9 +82,19 @@ type Source interface {
 
 type replica struct {
 	lastOK time.Time
-	series map[string]float64 // previous values of the series
-	primed bool               // the first scrape only remembers values
+	series map[string]seriesVal // last values of the series
+	primed bool                 // the first scrape only remembers values
 }
+
+// seriesVal is the last value read for a series and when. A series that is missing from an answer keeps its
+// value for seriesKeep: when it comes back, only what was added since counts — an exporter that answered in
+// part, or a series Prometheus dropped for one poll, must not look like a counter that started from zero.
+type seriesVal struct {
+	v  float64
+	at time.Time
+}
+
+const seriesKeep = time.Hour
 
 // latency is the last latency of an edge; its counter and histogram may arrive in different frames.
 type latency struct {
@@ -455,9 +465,12 @@ func (c *Collector) ingest(ok []probeResult, now time.Time, acc map[[2]string]*E
 		if !r.scraped {
 			continue
 		}
-		cur := make(map[string]float64, len(r.samples))
+		if rep.series == nil {
+			rep.series = make(map[string]seriesVal, len(r.samples))
+		}
 		for _, s := range r.samples {
-			cur[s.key] = s.value
+			prev, seen := rep.series[s.key]
+			rep.series[s.key] = seriesVal{s.value, now}
 			if g := r.node.gauge; g != nil && g.Metric == s.name && all(g.match, s.labels) {
 				if v, seen := seenGauge[r.node.ID]; !seen || s.value > v {
 					seenGauge[r.node.ID] = s.value
@@ -471,15 +484,22 @@ func (c *Collector) ingest(ok []probeResult, now time.Time, acc map[[2]string]*E
 			if !rep.primed {
 				continue
 			}
-			// A new series starts from zero; a value below the previous one means a restart.
+			// A series never seen before starts from zero; a value below the previous one means a restart.
 			delta := s.value
-			if prev, seen := rep.series[s.key]; seen && s.value >= prev {
-				delta = s.value - prev
+			if seen && s.value >= prev.v {
+				delta = s.value - prev.v
 			}
 			// Zero increases pass too: a histogram needs all of its bounds.
 			c.route(acc, hist, r.node, s, delta, now)
 		}
-		rep.series, rep.primed = cur, true
+		rep.primed = true
+		if len(rep.series) > len(r.samples) { // some series were not in this answer: forget the long gone
+			for k, v := range rep.series {
+				if now.Sub(v.at) > seriesKeep {
+					delete(rep.series, k)
+				}
+			}
+		}
 	}
 }
 
