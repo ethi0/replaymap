@@ -3,8 +3,9 @@
 ## Helm chart
 
 The chart [`charts/replaymap`](../charts/replaymap) installs a ConfigMap with the topology, a StatefulSet with one
-replica and a volume for history, a Service and, optionally, an Ingress. Its values are listed in the
-[chart's README](../charts/replaymap/README.md).
+replica and a volume for history, a Service and, optionally, an Ingress, a `ServiceMonitor` and a `PrometheusRule`.
+Its values are listed in the [chart's README](../charts/replaymap/README.md). The chart is published as an OCI
+artifact; its version equals the version of replaymap.
 
 ```bash
 # made-up traffic, to look at the map
@@ -16,9 +17,12 @@ helm upgrade --install replaymap oci://ghcr.io/ethi0/charts/replaymap -n monitor
   --set-file config=replaymap.yml
 ```
 
-Checked on a single-node cluster (Docker Desktop, Kubernetes 1.34): replica counts through a headless Service follow
-scaling, history on the volume survives a pod restart, a changed config is picked up without one. Not checked:
-NetworkPolicies, a real Ingress controller, multi-node clusters.
+What has been checked, all on a single-node cluster (Docker Desktop, Kubernetes 1.34 to 1.36): replica counts
+through a headless Service follow scaling, history on the volume survives a pod restart, a changed config is picked
+up without one, the map works under `basePath`. The chart's `ServiceMonitor` and `PrometheusRule` are accepted by
+the Prometheus Operator API; the same scrape and rules run on a real stand from hand-written objects. Not checked:
+a real Ingress controller, NetworkPolicies, multi-node and dual-stack clusters, metrics endpoints behind
+kube-rbac-proxy or a mesh with mTLS — those parts are covered by tests only.
 
 ## Plain manifests
 
@@ -34,8 +38,11 @@ Both use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To
 registry the cluster can pull from and set it in `image.repository` and `image.tag` (or in the StatefulSet):
 
 ```bash
-docker build -t registry.example.com/tools/replaymap:0.10.2 . && docker push registry.example.com/tools/replaymap:0.10.2
+docker build --build-arg VERSION=0.10.2 -t registry.example.com/tools/replaymap:0.10.2 . \
+  && docker push registry.example.com/tools/replaymap:0.10.2
 ```
+
+`VERSION` is what the page header and `-version` show; without it the build calls itself `dev`.
 
 ## What to prepare in the cluster
 
@@ -97,8 +104,16 @@ of a shared host name start it with `-base-path /replaymap` (`basePath` in the c
 prefix on. SSE needs response buffering off — for
 ingress-nginx: `nginx.ingress.kubernetes.io/proxy-buffering: "off"`.
 
-**Storage.** One replica, `ReadWriteOnce`, 2 Gi is plenty for a week of a system with tens of nodes. Without a
-volume replaymap works, but history and known links are lost on restart.
+**Storage.** One replica, `ReadWriteOnce`; the default 2 Gi is a wide margin — a 41-node system with light
+traffic takes 7 MB for five days. Without a volume replaymap works, but history and known links are lost on
+restart. `helm uninstall` leaves the PersistentVolumeClaim in place.
+
+**Upgrades.** `helm upgrade` to a new version restarts the only pod: the map is away for 10–20 seconds and the
+history has a hole of that length, marked on the page. A change of the config alone restarts nothing.
+
+**Replica counts and autoscaling.** replaymap does not talk to the Kubernetes API (the chart creates no RBAC): it
+sees as many replicas as the headless Service has ready addresses, and expects as many as `replicas` says. In a
+dual-stack cluster a name gives two addresses per pod; the IPv4 ones are used.
 
 **Config changes.** replaymap re-reads its config when the file changes, without a restart: edit the ConfigMap (or
 run `helm upgrade`) and wait a minute or two — that is how long Kubernetes takes to refresh the file in the pod.

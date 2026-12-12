@@ -2,7 +2,8 @@
 
 [replaymap](https://github.com/ethi0/replaymap) is a live map of calls between services and stores, with seven days
 of replayable history. The chart installs one instance: a StatefulSet with a volume for history, a ConfigMap with
-the topology, a Service and, optionally, an Ingress.
+the topology, a Service and, optionally, an Ingress, a `ServiceMonitor` and a `PrometheusRule`. It needs
+Kubernetes 1.23 or newer and creates no RBAC: replaymap does not talk to the Kubernetes API.
 
 ## Install
 
@@ -22,7 +23,11 @@ helm upgrade --install replaymap oci://ghcr.io/ethi0/charts/replaymap -n monitor
 ```
 
 Check the file before installing: `docker run --rm -v "$PWD/replaymap.yml:/replaymap.yml:ro" ethi0/replaymap -config /replaymap.yml -check`.
-A mistake in it is a startup error: the pod does not start and `kubectl logs` names the line.
+A mistake in it is a startup error on the first install: the pod does not start and `kubectl logs` names the
+line. A running replaymap keeps the previous config instead and says so in the log.
+
+With a Prometheus in the cluster there may be no topology to write at all — see `prometheus` and `discover` in the
+configuration reference.
 
 What the cluster has to provide — headless Services for replica counts, reachable metrics ports — is described in
 [docs/kubernetes.md](https://github.com/ethi0/replaymap/blob/master/docs/kubernetes.md).
@@ -60,7 +65,7 @@ What the cluster has to provide — headless Services for replica counts, reacha
 | `ingress.enabled` | `false` | |
 | `ingress.className` | `""` | |
 | `ingress.annotations` | `{}` | |
-| `ingress.hosts` | `[]` | host names; replaymap is served from the root of each |
+| `ingress.hosts` | `[]` | host names; replaymap is served from the root of each, or under `basePath` |
 | `ingress.tls` | `[]` | |
 | `metrics.serviceMonitor.enabled` | `false` | a `ServiceMonitor` for the Prometheus Operator: scrape replaymap's own `/metrics` |
 | `metrics.serviceMonitor.interval` | `30s` | |
@@ -85,7 +90,7 @@ What the cluster has to provide — headless Services for replica counts, reacha
   The pod is ready while frames are being built — a source or a disk that fails raises an alert and does not take
   the map away. Details: [docs/monitoring.md](https://github.com/ethi0/replaymap/blob/master/docs/monitoring.md).
 - **Under a path.** `basePath: /replaymap` serves the map at `https://host/replaymap/`. The proxy has to pass the
-  prefix on; the chart's Ingress does.
+  prefix on; the chart's Ingress does. `/healthz`, `/readyz` and `/metrics` stay at the root of the Service.
 - **The live stream is SSE** and needs response buffering off. For ingress-nginx:
 
   ```yaml
@@ -97,7 +102,10 @@ What the cluster has to provide — headless Services for replica counts, reacha
     hosts: [replaymap.example.com]
   ```
 
-- **One instance.** History lives on its disk, so the chart has no `replicaCount`.
+- **One instance.** History lives on its disk, so the chart has no `replicaCount`. An upgrade to a new version
+  restarts the pod: the map is away for 10–20 seconds and the history has a hole of that length, marked on the
+  page.
+- **The header shows both versions** — of replaymap and of this chart — in its corner.
 - **The volume outlives the release.** `helm uninstall` leaves the PersistentVolumeClaim `data-<name>-0`; delete it
   yourself if the history is not needed.
 - **Versions.** The chart is released together with replaymap: chart version = application version.

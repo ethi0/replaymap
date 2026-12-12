@@ -13,7 +13,12 @@ Please do not open a public issue. Use GitHub's private reporting instead:
   auth, a client certificate) are sent only where the config names an `auth` profile, and are read from files —
   the config itself holds no secrets.
 - `/metrics` of replaymap itself is as open as the page: it shows node names and counters.
-- The page can be embedded only by the origins listed in `REPLAYMAP_FRAME_ANCESTORS`.
-- The container runs as a non-root user and writes only to its history directory.
+- The API answers anyone who can reach the port: the topology (names, groups, tags — not addresses or credentials)
+  and the whole history. A request for a long window of history costs CPU; there is no rate limit.
+- The page loads nothing from other origins (`Content-Security-Policy: default-src 'self'`) and can be embedded
+  only by the origins listed in `-frame-ancestors`.
+- The container runs as a non-root user on a read-only root filesystem and writes only to its history directory.
+- In Kubernetes replaymap needs no access to the API; the Helm chart creates no RBAC and does not mount a service
+  account token unless asked.
 
 Only the latest release receives fixes.

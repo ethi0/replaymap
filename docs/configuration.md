@@ -9,10 +9,21 @@ reload themselves, history stays. Counters are read afresh, so the first frame a
 A changed file that does not parse is reported in the log and the running config stays. Flags are not re-read.
 A full example: [`replaymap.example.yml`](../replaymap.example.yml).
 
+| Section | |
+|---|---|
+| `title`, `lang`, `tick`, `fade`, `down_after`, `slow` | the page and the frame, below |
+| `nodes` | what is on the map and how each node is checked, below |
+| [`auth`](#authentication-and-tls-auth) | credentials and TLS for fetching metrics |
+| [`prometheus`](#prometheus-as-the-source-prometheus) | read everything from a Prometheus server instead of the services |
+| [`discover`](#discovered-nodes-discover) | make nodes out of the ends of calls |
+| [`calls`](#rules-calls) | rules that turn counters and histograms into links |
+| [`gauges`](#values-on-nodes-gauges) | a current value shown on a node |
+| [`roles`](#roles) | primary / standby, read from a metric |
+
 ```yaml
 title: shop       # page header (environment name)
 lang: en          # UI language: en (default) or ru; ?lang=ru overrides it in a browser
-tick: 1s          # frame length, minimum 200ms
+tick: 1s          # frame length (default 1s, minimum 200ms)
 fade: 8           # frames of silence before a line turns grey; also how long a latency stays attached to an edge
 down_after: 2     # frames a replica may stay silent before it counts as dead
 slow: 500ms       # latency threshold for the amber highlight; absent = no highlight
@@ -33,10 +44,17 @@ nodes:
       tcp:  ["orders-db:5432"]        # only checks that the port accepts connections
       scrape: ["orders-db-exporter:9187/metrics"]   # metrics only: says nothing about the node being alive
       auth: mesh                      # credentials for http and scrape, see "Authentication and TLS"
-      prom: { job: orders }           # take the node from Prometheus instead, see "Prometheus as the source"
+      # prom: { job: orders }         # instead of http and scrape: take the node from Prometheus,
+      # up_metric: pg_up              #   see "Prometheus as the source"
     needs: [orders-db, redis]         # declared dependencies: dashed until the first call
     relay: orders-db                  # whatever reaches this node is drawn onwards (pgbouncer → postgres)
 ```
+
+- A `service`, `worker` or `store` needs a probe: `http`, `tcp` or `prom`. Something you cannot check is
+  `kind: external`.
+- An address is `host:port/path` for `http` and `scrape` (`http://` is implied, `https://` is written out) and
+  `host:port` for `tcp`. The port is always given.
+- An `id` is stored in the history and in links to the page: keep it short and stable, without `>`.
 
 `kind: external` nodes are somebody else's: clients, third-party APIs, cloud endpoints, services known only from
 traces. Without a probe such a node has no state and only receives edges. With one it is checked for reachability and
@@ -72,6 +90,10 @@ Several addresses in one list add up.
 or when it changes: the name does not resolve, the connection is refused, the answer is an error status, or there
 was no answer within the frame. A probe has to fit into one `tick`; for an exporter that takes longer, raise
 `tick` or read the node from Prometheus.
+
+**Limits.** A probe gets one frame minus 100 ms. Of a `/metrics` answer the first 8 MB are read. A replica that
+has not answered for a minute is forgotten together with its counters; when it comes back, its first poll only
+remembers the values.
 
 **Exporters.** replaymap never logs in to a database. What a store knows about itself (replication lag, queries passed
 on by a pooler) is read from the exporter standing next to it: put the exporter into `probe.scrape`. Its series are
@@ -110,12 +132,15 @@ nodes:
 - A profile is used for the node's `http` and `scrape` addresses. `tcp` probes and the reachability checks of
   external nodes send nothing.
 - Secrets are never written in the config: tokens and passwords are files, read on every request, so a rotated
-  token (a Kubernetes service account token, for example) is picked up without a restart. The CA file is read once.
-- Every replica is still dialled by its IP address; the certificate is checked against the host name of the address
-  (or `server_name`), and the same name is sent in the `Host` header.
+  token (a Kubernetes service account token, for example) is picked up without a restart. A client certificate is
+  read on every handshake. The CA file is read once.
+- Every replica is still dialled by its IP address. Over HTTPS the certificate is checked against the host name
+  of the address (or `server_name`), and that name is sent in the `Host` header. Over plain HTTP the `Host` header
+  carries the IP address.
+- A profile named `none` cannot be declared: `auth: none` on a node means "no credentials".
 - `bearer_token_file` and `basic_auth` are mutually exclusive.
 - A refused request (`HTTP 401`, a certificate error) looks like a dead replica on the map; the reason is in
-  replaymap's log, once per address and again when it changes.
+  replaymap's log (see "When a probe fails" above).
 
 ### Prometheus as the source: `prometheus`
 
@@ -126,9 +151,9 @@ access to that server only. A full example: [`examples/prometheus/replaymap.yml`
 ```yaml
 prometheus:
   url: http://prometheus.monitoring.svc:9090
-  every: 30s                    # the scrape interval of the server (default 15s)
+  every: 30s                    # the scrape interval of the server (default 15s; at least one frame and 1s)
   auth: default                 # a profile from the auth section, when the API needs credentials or TLS settings
-  selector: 'namespace="shop"'  # extra label matchers added to every query
+  selector: 'namespace="shop"'  # extra label matchers added to every query, without braces
 
 nodes:
   - id: api
@@ -154,9 +179,11 @@ nodes:
 - **Mixing.** `probe.prom` together with `probe.tcp`: the TCP check decides whether the node is alive, Prometheus
   only supplies its series. `probe.prom` cannot be combined with `http` or `scrape` on one node; different nodes
   may use different sources.
-- **One query per poll** asks for the current value of every series named in the rules, whatever the number of
-  nodes. replaymap polls twice per `every`, so that a scrape is never missed. Narrow the query with `selector` on a
-  large server.
+- **One query per poll** (`POST /api/v1/query`) asks for the current value of every series named in the rules,
+  whatever the number of nodes. replaymap polls twice per `every`, so that a scrape is never missed, and waits for
+  an answer for `every`, at most 10 s. Narrow the query with `selector` on a large server.
+- **Credentials.** The `default` profile is not applied to the Prometheus API: name the profile in
+  `prometheus.auth`. `probe.auth` is for `http` and `scrape` addresses and cannot be set on a `prom` node.
 - **Time resolution.** Prometheus learns new values once per scrape, so the calls of one poll interval are known
   only at its end. replaymap spreads them evenly over the frames until the next poll: the map is one interval
   behind and shows the average pace of the interval, not second-by-second bursts. Latency is the p95 of the
@@ -255,7 +282,7 @@ how critical it is, who owns it. A tag is one word.
 
 ```yaml
 nodes:
-  - { id: orders,   kind: service,  tags: [core] }
+  - { id: orders,   kind: service,  tags: [core], probe: { http: ["orders:8080/metrics"] } }
   - { id: postgres, kind: store,    tags: [data], probe: { tcp: ["db:5432"] } }
   - { id: redis,    kind: store,    tags: [cache], probe: { tcp: ["redis:6379"] } }
   - { id: payments, kind: external, tags: [ext-api], probe: { url: ["https://api.payments.example/"] } }
@@ -289,16 +316,20 @@ drop the static `note`: after a failover a note would be wrong.
 |---|---|---|
 | `-config` / `REPLAYMAP_CONFIG` | `replaymap.yml` | topology |
 | `-version` | — | print the version and exit |
-| `-check` | — | validate the config and exit |
+| `-check` | — | validate the config and exit: `replaymap.yml: ok, 12 nodes, 3 rules`, or the error and a non-zero status |
 | `-listen` / `REPLAYMAP_LISTEN` | `:9120` | HTTP address |
 | `-data` / `REPLAYMAP_DATA` | `data` | history directory |
 | `-retention` / `REPLAYMAP_RETENTION` | `168h` | how long history is kept |
 | `-forget` / `REPLAYMAP_FORGET` | `24h` | silence after which a link disappears from the graph |
 | `-grafana-url` / `REPLAYMAP_GRAFANA_URL` | — | "Grafana ↗" link in the header |
-| `-frame-ancestors` / `REPLAYMAP_FRAME_ANCESTORS` | `'self'` | who may embed the page in an iframe |
-| `-base-path` / `REPLAYMAP_BASE_PATH` | — | path prefix the page is served under (`/replaymap`), for a proxy that passes the prefix on; `/healthz`, `/readyz` and `/metrics` also stay at the root |
-| `-demo` / `REPLAYMAP_DEMO` | off | made-up traffic instead of polling |
+| `-frame-ancestors` / `REPLAYMAP_FRAME_ANCESTORS` | `'self'` | who may embed the page in an iframe (CSP `frame-ancestors`): `'self' https://grafana.example.com` |
+| `-base-path` / `REPLAYMAP_BASE_PATH` | — | path prefix the page is served under (`/replaymap`), for a proxy that passes the prefix on; `/healthz`, `/readyz` and `/metrics` also stay at the root, and the root redirects to the prefix |
+| `-demo` / `REPLAYMAP_DEMO` | off | made-up traffic along the `needs` of the config instead of polling; its frames go to `<data>/demo`, apart from the real history. The variable switches it on with any non-empty value |
 | `REPLAYMAP_CHART_VERSION` | — | version of the Helm chart, set by the chart; shown in the page header next to the version of replaymap |
+
+A flag wins over its variable. Durations are written the Go way — `168h`, `90m`, `36h30m`; there is no `d` for
+days. A variable with a duration that does not parse is ignored and the default is used, while the same mistake in
+a flag is a startup error: when in doubt, pass the flag.
 
 Page parameters: `?embed=1` — graph and scrubber only, `?theme=dark|light`, `?lang=en|ru`, `?tag=core` — focus on a
 tag.
@@ -312,5 +343,18 @@ as the history is kept. Following live or playing back, the address stays clean.
 ## History
 
 Every frame is appended to `<data>/YYYYMMDD-HH.jsonl` (one UTC hour per file). A closed hour is gzipped; files older
-than the retention are removed. Once a minute a key frame with the full state is written, so history can be opened
-at any point. The image runs as a non-root user with a read-only root filesystem and writes to `/data` only.
+than the retention are removed. Every 60 frames a key frame with the full state is written, so history can be
+opened at any point. The frame format is in [api.md](api.md).
+
+- **Size.** A frame holds only what changed and the calls of that frame, so the size follows the traffic, not
+  the number of nodes. Measured: 41 nodes with light traffic at one frame per second — 7 MB on disk for five
+  days.
+- **What else is in the directory.** `discovered.json` — the nodes found by `discover`; `demo/` — the frames of
+  demo mode.
+- **Without the disk** the live map still works: when a frame cannot be written, the page gets it all the same,
+  the error is in the log once a minute and in `replaymap_history_write_errors_total`. That time is missing from
+  the history.
+- **A copy.** A closed hour (`*.jsonl.gz`) never changes and can be copied at any time.
+- **A restart** leaves a hole for as long as replaymap was not running; the page marks it.
+
+The image runs as a non-root user (65534) with a read-only root filesystem and writes to `/data` only.

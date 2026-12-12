@@ -18,7 +18,9 @@ go run . -config replaymap.example.yml -check
 The project has no build step for the UI and one Go dependency (`yaml.v3`). Please keep it that way unless there is a
 strong reason: no frontend frameworks, no extra services.
 
-Code comments are short and say only what the code does not. User-facing behaviour is documented in `docs/`.
+Code comments are short and say only what the code does not. User-facing behaviour is documented in `docs/`: a
+new config key, flag, metric, address or chart value goes into the matching page (and the chart's README) in the
+same change, and into `CHANGELOG.md`.
 
 ## Releasing
 

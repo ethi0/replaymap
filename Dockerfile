@@ -10,7 +10,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /replaymap . \
     && mkdir /data
 
-# Empty image: the binary, CA certificates (for https checks of external nodes) and /data.
+# Empty image: the binary, CA certificates (for https: metrics endpoints, Prometheus, checks of external nodes) and /data.
 # Runs as non-root; /data is owned by 65534 so that a named volume is writable.
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/

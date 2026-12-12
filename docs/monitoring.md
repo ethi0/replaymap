@@ -48,6 +48,9 @@ not show — node names and counters.
 
 Per-node series start from zero when the config is reloaded.
 
+For scale: with 41 nodes probed directly every second replaymap spends about a quarter of a second on a frame —
+nearly all of it waiting for answers — and holds 36 MB of memory.
+
 ### The state of the map
 
 Of the map itself replaymap exports only whether a node is up:

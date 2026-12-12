@@ -17,9 +17,10 @@ exposes counters from which calls can be derived. This page describes both.
 | replaymap can open TCP connections to every probed address | liveness of stores (`probe.tcp`) and scraping (`probe.http`) |
 | Metrics endpoints answer plain HTTP, or HTTPS with a bearer token, basic auth or a client certificate | see `auth` in [configuration.md](configuration.md) |
 | A DNS name of a service resolves to **all** of its instances | every IP is counted as one replica (`2/3` in the node) |
-| A scrape answers within one frame (1 s by default) | a slower answer is a missed frame; `down_after` missed frames mean "down" |
-| A persistent volume of a few hundred MB | history: about 0.3 KB per frame, ~26 MB a day before gzip for a small system |
+| A scrape answers within one frame (1 s by default) | a slower answer is a missed frame; `down_after` missed frames mean "down", and the log says the answer did not fit |
+| A persistent volume | history: 7 MB for five days of a 41-node system with light traffic; 1–2 GB is a wide margin |
 | replaymap itself is reachable by browsers only through something that authenticates | replaymap has no login |
+| The expected number of replicas is known in advance | it is written in the config (`replicas`); replaymap does not ask an orchestrator |
 
 Replica discovery is DNS only. A docker compose service name resolves to the IPs of all its containers. In
 Kubernetes use a **headless** Service (`clusterIP: None`): it resolves to pod IPs; a regular ClusterIP Service
@@ -34,7 +35,7 @@ its series in `calls` and `gauges` ([configuration.md](configuration.md)). The a
 
 ## 2. Where calls come from
 
-There are three ways; they can be mixed in one config.
+There are several ways; they can be mixed in one config.
 
 ### 2a. Counters in the services (most precise)
 
@@ -103,6 +104,15 @@ for latency — a rule may have only `latency:`.
 With `discover` in the config the ends of calls become nodes by themselves; together with a Prometheus source a
 map needs nothing but a few rules. See "Discovered nodes" in [configuration.md](configuration.md).
 
+### Which one
+
+| | Change to the services | Precision | Delay |
+|---|---|---|---|
+| 2a. Counters, scraped directly | a counter in the client wrapper | exact, per frame | none |
+| 2b. Metrics with both ends | none | as exact as the exporter | none |
+| 2c. Traces through a Collector | none, if they already send traces | understated under sampling; has latency | seconds |
+| The same series through Prometheus | none | the average of a scrape interval | one scrape interval |
+
 ## 3. Checklist
 
 - [ ] either replaymap reads from Prometheus (`prometheus` section), or:
@@ -113,3 +123,4 @@ map needs nothing but a few rules. See "Discovered nodes" in [configuration.md](
 - [ ] `replaymap -config replaymap.yml -check` passes
 - [ ] replaymap has a persistent volume for `/data`
 - [ ] the replaymap UI is published only behind authentication
+- [ ] replaymap itself is watched: its `/metrics` is scraped and the alerts are loaded ([monitoring.md](monitoring.md))
