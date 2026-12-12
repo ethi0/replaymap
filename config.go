@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -144,12 +145,44 @@ func (r *Rule) name() string {
 type Duration time.Duration
 
 func (d *Duration) UnmarshalYAML(v *yaml.Node) error {
-	x, err := time.ParseDuration(v.Value)
+	x, err := parseDuration(v.Value)
 	if err != nil {
 		return fmt.Errorf("line %d: %w", v.Line, err)
 	}
 	*d = Duration(x)
 	return nil
+}
+
+// Set and String make a Duration a command-line flag.
+func (d *Duration) Set(s string) error {
+	x, err := parseDuration(s)
+	if err == nil {
+		*d = Duration(x)
+	}
+	return err
+}
+
+func (d *Duration) String() string { return time.Duration(*d).String() }
+
+// parseDuration is time.ParseDuration plus days in front: "30d", "1d12h".
+func parseDuration(s string) (time.Duration, error) {
+	head, rest, ok := strings.Cut(s, "d")
+	if !ok {
+		return time.ParseDuration(s)
+	}
+	days, err := strconv.ParseUint(head, 10, 32)
+	if err != nil || days > 36500 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	d := time.Duration(days) * 24 * time.Hour
+	if rest != "" {
+		x, err := time.ParseDuration(rest)
+		if err != nil || x < 0 {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		d += x
+	}
+	return d, nil
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -203,8 +236,8 @@ func ParseConfig(raw []byte) (*Config, error) {
 	c.byID = map[string]*Node{}
 	for i := range c.Nodes {
 		n := &c.Nodes[i]
-		if n.ID == "" || strings.HasPrefix(n.ID, "$") {
-			return nil, fmt.Errorf("node #%d: empty or reserved id", i+1)
+		if !validID(n.ID) {
+			return nil, fmt.Errorf("node #%d: id %q: expected 1 to 80 characters, not starting with \"$\", without \">\" and control characters", i+1, n.ID)
 		}
 		if c.byID[n.ID] != nil {
 			return nil, fmt.Errorf("node %q is declared twice", n.ID)

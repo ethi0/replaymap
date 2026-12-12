@@ -47,11 +47,21 @@ func env(key, def string) string {
 	return def
 }
 
-func envDur(key string, def time.Duration) time.Duration {
-	if d, err := time.ParseDuration(os.Getenv(key)); err == nil {
-		return d
+// envDur reads a duration from a variable. A value that does not parse stops the start: falling back to the
+// default would keep a week of history for someone who asked for a month.
+func envDur(key string, def time.Duration) Duration {
+	d, err := durationOr(os.Getenv(key), def)
+	if err != nil {
+		log.Fatalf("%s: %v", key, err)
 	}
-	return def
+	return Duration(d)
+}
+
+func durationOr(s string, def time.Duration) (time.Duration, error) {
+	if s == "" {
+		return def, nil
+	}
+	return parseDuration(s)
 }
 
 func main() {
@@ -59,13 +69,16 @@ func main() {
 		cfgPath   = flag.String("config", env("REPLAYMAP_CONFIG", "replaymap.yml"), "topology and rules")
 		listen    = flag.String("listen", env("REPLAYMAP_LISTEN", ":9120"), "HTTP listen address")
 		dataDir   = flag.String("data", env("REPLAYMAP_DATA", "data"), "history directory")
-		retention = flag.Duration("retention", envDur("REPLAYMAP_RETENTION", 7*24*time.Hour), "how long to keep history")
-		forget    = flag.Duration("forget", envDur("REPLAYMAP_FORGET", 24*time.Hour), "silence after which an edge disappears from the graph")
+		keep      = envDur("REPLAYMAP_RETENTION", 7*24*time.Hour)
+		quiet     = envDur("REPLAYMAP_FORGET", 24*time.Hour)
 		grafana   = flag.String("grafana-url", env("REPLAYMAP_GRAFANA_URL", ""), "Grafana link in the header")
 		ancestors = flag.String("frame-ancestors", env("REPLAYMAP_FRAME_ANCESTORS", "'self'"), "who may embed the page in an iframe (CSP frame-ancestors)")
 		demo      = flag.Bool("demo", env("REPLAYMAP_DEMO", "") != "", "made-up traffic instead of probes")
 		basePath  = flag.String("base-path", env("REPLAYMAP_BASE_PATH", ""), "path prefix the page is served under, e.g. /replaymap")
 	)
+	flag.Var(&keep, "retention", "how long to keep history")
+	flag.Var(&quiet, "forget", "silence after which an edge disappears from the graph")
+	retention, forget := (*time.Duration)(&keep), (*time.Duration)(&quiet)
 	check := flag.Bool("check", false, "validate the config and exit")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
@@ -99,7 +112,7 @@ func main() {
 		return NewCollector(cfg)
 	}
 	src := source(cfg)
-	hub := &Hub{subs: map[chan []byte]struct{}{}}
+	hub := newHub()
 	view := newView(cfg, *grafana, *demo)
 	found := &foundKeeper{dir: *dataDir, keep: *retention}
 
@@ -259,34 +272,73 @@ func run(ctx context.Context, cfg *Config, src Source, store *Store, hub *Hub, v
 				}
 			}
 			if b, err := json.Marshal(fr); err == nil {
-				hub.Publish(b)
+				hub.Publish(b, func() []byte { return keyFrame(store) })
 			}
 		}
 	}
 }
 
+// keyFrame is the current state as a key frame in JSON; nil before the first frame.
+func keyFrame(store *Store) []byte {
+	if store == nil {
+		return nil
+	}
+	fr, ok := store.Key()
+	if !ok {
+		return nil
+	}
+	b, _ := json.Marshal(fr)
+	return b
+}
+
 // Hub fans frames out to the open SSE connections.
 type Hub struct {
 	mu   sync.Mutex
-	subs map[chan []byte]struct{}
+	subs map[chan []byte]bool // true: the client missed a message and needs a key frame next
 }
 
-// Publish sends a frame; Event sends a named event (a new config version).
-func (h *Hub) Publish(frame []byte) {
-	h.send(append(append([]byte("data: "), frame...), '\n', '\n'))
+func newHub() *Hub { return &Hub{subs: map[chan []byte]bool{}} }
+
+func message(frame []byte) []byte { return append(append([]byte("data: "), frame...), '\n', '\n') }
+
+// Publish sends a frame. A client that missed a message gets the frame key() returns instead — the same moment
+// with the full state — because the changes it missed are in no later regular frame.
+func (h *Hub) Publish(frame []byte, key func() []byte) {
+	msg := message(frame)
+	var full []byte
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch, behind := range h.subs {
+		b := msg
+		if behind {
+			if full == nil {
+				if full = msg; key != nil {
+					if k := key(); k != nil {
+						full = message(k)
+					}
+				}
+			}
+			b = full
+		}
+		select {
+		case ch <- b:
+			h.subs[ch] = false
+		default:
+			h.subs[ch] = true
+		}
+	}
 }
 
+// Event sends a named event (a new config version).
 func (h *Hub) Event(name, data string) {
-	h.send([]byte("event: " + name + "\ndata: " + data + "\n\n"))
-}
-
-func (h *Hub) send(b []byte) {
+	b := []byte("event: " + name + "\ndata: " + data + "\n\n")
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for ch := range h.subs {
 		select {
 		case ch <- b:
-		default: // a slow client skips a frame; the next key frame catches it up
+		default:
+			h.subs[ch] = true
 		}
 	}
 }
@@ -294,7 +346,7 @@ func (h *Hub) send(b []byte) {
 func (h *Hub) Subscribe() (chan []byte, func()) {
 	ch := make(chan []byte, 32)
 	h.mu.Lock()
-	h.subs[ch] = struct{}{}
+	h.subs[ch] = false
 	h.mu.Unlock()
 	return ch, func() {
 		h.mu.Lock()
@@ -448,6 +500,11 @@ func routes(v *View, store *Store, hub *Hub, ancestors string) http.Handler {
 		ch, cancel := hub.Subscribe()
 		defer cancel()
 		w.Write([]byte("retry: 2000\n\nevent: config\ndata: " + v.cur.Load().version + "\n\n"))
+		// The state as it is now, taken after subscribing so that no frame falls in between: a page that
+		// reconnects has missed frames, and the node changes in them are in no later regular frame.
+		if k := keyFrame(store); k != nil {
+			w.Write(message(k))
+		}
 		fl.Flush()
 		for {
 			select {

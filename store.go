@@ -149,6 +149,7 @@ type Store struct {
 	f        *os.File
 	seg      string
 	sinceKey int
+	last     Frame // the newest frame of this process; zero before the first one
 }
 
 func OpenStore(dir string, retention, forget time.Duration) (*Store, error) {
@@ -195,6 +196,7 @@ func (s *Store) Append(now time.Time, nodes map[string]NodeState, edges []Edge) 
 		s.sinceKey++
 	}
 	s.st.Apply(fr)
+	s.last = fr
 	if fileErr != nil {
 		return fr, fileErr
 	}
@@ -204,6 +206,17 @@ func (s *Store) Append(now time.Time, nodes map[string]NodeState, edges []Edge) 
 	}
 	_, err = s.f.Write(append(line, '\n'))
 	return fr, err
+}
+
+// Key returns the newest frame as a key frame, for a stream client that has not seen the frames before it;
+// false before the first frame.
+func (s *Store) Key() (Frame, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.last.T == 0 {
+		return Frame{}, false
+	}
+	return Frame{T: s.last.T, Key: true, Nodes: s.st.nodesCopy(), Seen: s.st.seenList(), Edges: s.last.Edges}, true
 }
 
 func (s *Store) rotate(seg string, now time.Time) error {

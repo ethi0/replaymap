@@ -38,8 +38,8 @@ Both use the published image `ethi0/replaymap` (linux/amd64 and linux/arm64). To
 registry the cluster can pull from and set it in `image.repository` and `image.tag` (or in the StatefulSet):
 
 ```bash
-docker build --build-arg VERSION=0.10.2 -t registry.example.com/tools/replaymap:0.10.2 . \
-  && docker push registry.example.com/tools/replaymap:0.10.2
+docker build --build-arg VERSION=0.10.3 -t registry.example.com/tools/replaymap:0.10.3 . \
+  && docker push registry.example.com/tools/replaymap:0.10.3
 ```
 
 `VERSION` is what the page header and `-version` show; without it the build calls itself `dev`.

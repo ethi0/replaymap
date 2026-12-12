@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.3 — 2026-12-12
+
+- Fixed: `REPLAYMAP_RETENTION` or `REPLAYMAP_FORGET` with a value that does not parse (`30d`) was silently replaced
+  by the default — a week of history instead of the month asked for. It is now a startup error that names the
+  variable.
+- Durations take whole days in front: `30d`, `1d12h` — in the flags, the variables and the config.
+- Fixed: after the live stream reconnected, or when a page read it too slowly, a node could keep its old state on
+  the map until the next key frame — up to a minute at `tick: 1s`, ten at `tick: 10s`. A stream now starts with
+  the current state, and a page that missed a frame gets the state in full with the next one.
+- Fixed: over plain HTTP the `Host` header of a probe carried the IP address, so a target behind a proxy that
+  routes by name answered 404 or with another site. It now carries the name of the address, as over HTTPS.
+- Fixed: a node `id` with `>` passed the config check and then lost its links on the page. Such an id is now a
+  config error, as is one longer than 80 characters or with control characters.
+
 ## 0.10.2 — 2026-12-12
 
 - Fixed: a name with both IPv4 and IPv6 addresses was counted as two replicas per instance (`2/1` in a dual-stack

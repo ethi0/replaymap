@@ -54,7 +54,8 @@ nodes:
   `kind: external`.
 - An address is `host:port/path` for `http` and `scrape` (`http://` is implied, `https://` is written out) and
   `host:port` for `tcp`. The port is always given.
-- An `id` is stored in the history and in links to the page: keep it short and stable, without `>`.
+- An `id` is stored in the history and in links to the page: keep it short and stable. It is 1 to 80 characters,
+  does not start with `$` and has no `>` or control characters; anything else is a config error.
 
 `kind: external` nodes are somebody else's: clients, third-party APIs, cloud endpoints, services known only from
 traces. Without a probe such a node has no state and only receives edges. With one it is checked for reachability and
@@ -135,8 +136,8 @@ nodes:
   token (a Kubernetes service account token, for example) is picked up without a restart. A client certificate is
   read on every handshake. The CA file is read once.
 - Every replica is still dialled by its IP address. Over HTTPS the certificate is checked against the host name
-  of the address (or `server_name`), and that name is sent in the `Host` header. Over plain HTTP the `Host` header
-  carries the IP address.
+  of the address (or `server_name`). The `Host` header carries the name and the port of the address as written,
+  over HTTP and HTTPS alike, so a target behind a proxy that routes by name is reached.
 - A profile named `none` cannot be declared: `auth: none` on a node means "no credentials".
 - `bearer_token_file` and `basic_auth` are mutually exclusive.
 - A refused request (`HTTP 401`, a certificate error) looks like a dead replica on the map; the reason is in
@@ -327,9 +328,9 @@ drop the static `note`: after a failover a note would be wrong.
 | `-demo` / `REPLAYMAP_DEMO` | off | made-up traffic along the `needs` of the config instead of polling; its frames go to `<data>/demo`, apart from the real history. The variable switches it on with any non-empty value |
 | `REPLAYMAP_CHART_VERSION` | — | version of the Helm chart, set by the chart; shown in the page header next to the version of replaymap |
 
-A flag wins over its variable. Durations are written the Go way — `168h`, `90m`, `36h30m`; there is no `d` for
-days. A variable with a duration that does not parse is ignored and the default is used, while the same mistake in
-a flag is a startup error: when in doubt, pass the flag.
+A flag wins over its variable. Durations are written the Go way — `168h`, `90m`, `36h30m` — and may start with
+whole days: `30d`, `1d12h`. This holds for the flags, the variables and the config (`tick`, `slow`, `every`). A
+duration that does not parse is a startup error, in a flag and in a variable alike.
 
 Page parameters: `?embed=1` — graph and scrubber only, `?theme=dark|light`, `?lang=en|ru`, `?tag=core` — focus on a
 tag.

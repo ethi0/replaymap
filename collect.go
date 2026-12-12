@@ -574,7 +574,8 @@ func (c *Collector) keepLatency(hist map[[2]string]buckets, until time.Time) {
 	}
 }
 
-// get fetches the metrics of one replica: addr is its ip:port, the name stays in Host and in the TLS check.
+// get fetches the metrics of one replica: addr is its ip:port, the name of the address stays in Host and in
+// the TLS check.
 func (c *Collector) get(ctx context.Context, n *Node, tg target, addr string) ([]byte, error) {
 	name, auth := c.cfg.authFor(n)
 	client, scheme := c.client, "http"
@@ -589,9 +590,7 @@ func (c *Collector) get(ctx context.Context, n *Node, tg target, addr string) ([
 	if err != nil {
 		return nil, err
 	}
-	if tg.https {
-		req.Host = net.JoinHostPort(tg.host, tg.port)
-	}
+	req.Host = net.JoinHostPort(tg.host, tg.port)
 	if err := auth.apply(req); err != nil {
 		return nil, err
 	}

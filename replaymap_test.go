@@ -50,6 +50,9 @@ func TestConfigRejectsMistakes(t *testing.T) {
 		"empty rule":        "nodes:\n  - { id: a, kind: external }\ncalls:\n  - { from: a }",
 		"as without metric": "nodes:\n  - { id: a, kind: external }\n  - { id: b, kind: external }\ncalls:\n  - { latency: h, from: a, to: b, as: total }",
 		"unknown language":  "lang: de",
+		"id with >":         "nodes:\n  - { id: 'a>b', kind: external }",
+		"id with a newline": "nodes:\n  - { id: \"a\\nb\", kind: external }",
+		"days after hours":  "tick: 1h1d",
 	} {
 		if _, err := ParseConfig([]byte(y)); err == nil {
 			t.Errorf("%s: no error", name)
@@ -454,7 +457,7 @@ gauges:
 // /api/config carries a version and every stream starts by naming it.
 func TestConfigVersion(t *testing.T) {
 	version := func(cfg *Config) string {
-		srv := httptest.NewServer(routes(newView(cfg, "", false), nil, &Hub{subs: map[chan []byte]struct{}{}}, "'self'"))
+		srv := httptest.NewServer(routes(newView(cfg, "", false), nil, newHub(), "'self'"))
 		defer srv.Close()
 		res, err := http.Get(srv.URL + "/api/config")
 		if err != nil {
@@ -882,7 +885,7 @@ calls:
 	dir := t.TempDir()
 	c := NewCollector(cfg)
 	view := newView(cfg, "", false)
-	hub := &Hub{subs: map[chan []byte]struct{}{}}
+	hub := newHub()
 	events, cancel := hub.Subscribe()
 	defer cancel()
 	keeper := &foundKeeper{dir: dir, keep: time.Hour}
@@ -1030,7 +1033,7 @@ func TestVersionsInPageConfig(t *testing.T) {
 // Behind a proxy that passes a path prefix on: everything is served under it, /healthz also at the root.
 func TestBasePath(t *testing.T) {
 	cfg, _ := ParseConfig([]byte("nodes:\n  - { id: a, kind: external }"))
-	srv := httptest.NewServer(under("replaymap/", routes(newView(cfg, "", false), nil, &Hub{subs: map[chan []byte]struct{}{}}, "'self'")))
+	srv := httptest.NewServer(under("replaymap/", routes(newView(cfg, "", false), nil, newHub(), "'self'")))
 	defer srv.Close()
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for path, want := range map[string]int{
@@ -1064,7 +1067,7 @@ func TestConfigReload(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hub := &Hub{subs: map[chan []byte]struct{}{}}
+	hub := newHub()
 	events, unsub := hub.Subscribe()
 	defer unsub()
 	view := newView(cfg, "", true)
@@ -1134,7 +1137,7 @@ nodes:
 	}
 	dir := t.TempDir()
 	store, _ := OpenStore(dir, time.Hour, time.Hour)
-	hub := &Hub{subs: map[chan []byte]struct{}{}}
+	hub := newHub()
 	view := newView(cfg, "", false)
 	srv := httptest.NewServer(under("/map", routes(view, store, hub, "'self'")))
 	defer srv.Close()
@@ -1512,3 +1515,147 @@ nodes:
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// Durations take days, and a duration that does not parse is an error wherever it is written.
+func TestDurations(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		"168h": 168 * time.Hour, "30d": 30 * 24 * time.Hour, "1d12h": 36 * time.Hour, "0d": 0, "90m": 90 * time.Minute, "1.5h": 90 * time.Minute,
+	} {
+		if got, err := parseDuration(in); err != nil || got != want {
+			t.Errorf("parseDuration(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "30", "d", "1.5d", "-1d", "1d-1h", "1dd", "30 d", "month", "99999d"} {
+		if got, err := parseDuration(in); err == nil {
+			t.Errorf("parseDuration(%q) = %v, an error is expected", in, got)
+		}
+	}
+	// A variable: empty means the default, anything else is parsed or refused — never replaced silently.
+	if d, err := durationOr("", time.Hour); err != nil || d != time.Hour {
+		t.Fatalf("an unset variable: %v, %v", d, err)
+	}
+	if d, err := durationOr("30d", time.Hour); err != nil || d != 30*24*time.Hour {
+		t.Fatalf("30d in a variable: %v, %v", d, err)
+	}
+	if d, err := durationOr("30days", time.Hour); err == nil {
+		t.Fatalf("a variable that does not parse gave %v instead of an error", d)
+	}
+	var f Duration
+	if err := f.Set("2d"); err != nil || time.Duration(f) != 48*time.Hour || f.String() != "48h0m0s" {
+		t.Fatalf("flag value: %v, %v", f.String(), err)
+	}
+	cfg, err := ParseConfig([]byte("slow: 1d\nnodes:\n  - { id: a, kind: external }"))
+	if err != nil || time.Duration(cfg.Slow) != 24*time.Hour {
+		t.Fatalf("days in the config: %v", err)
+	}
+}
+
+// Over plain HTTP too the target sees the name of the address in Host, not the IP it was dialled by.
+func TestHostHeaderCarriesTheName(t *testing.T) {
+	var host atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host.Store(r.Host)
+		fmt.Fprintln(w, "m 1")
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	cfg, err := ParseConfig([]byte(fmt.Sprintf("nodes:\n  - { id: a, kind: service, probe: { http: ['web.shop.test:%s/metrics'] } }\ngauges:\n  - { metric: m, on: [a] }", port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCollector(cfg)
+	c.lookup = func(context.Context, string) ([]string, error) { return []string{"127.0.0.1"}, nil }
+	nodes, _ := c.Tick(context.Background(), time.Now())
+	if nodes["a"].Up != 1 {
+		t.Fatalf("the node must be alive: %+v", nodes["a"])
+	}
+	if got, _ := host.Load().(string); got != "web.shop.test:"+port {
+		t.Fatalf("Host = %q, want the name of the address", got)
+	}
+}
+
+// A stream client that missed frames gets the state in full: at once when it connects, and instead of the
+// next frame when it was too slow to take one.
+func TestStreamCatchesUp(t *testing.T) {
+	store, err := OpenStore(t.TempDir(), time.Hour, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := newHub()
+	cfg, _ := ParseConfig([]byte("nodes:\n  - { id: a, kind: external }"))
+	if keyFrame(store) != nil {
+		t.Fatal("no key frame before the first frame")
+	}
+	now := time.Now().Truncate(time.Hour).Add(10 * time.Minute) // away from the hour boundary, where a key frame is due anyway
+	publish := func(at time.Time, nodes map[string]NodeState, edges []Edge) Frame {
+		fr, err := store.Append(at, nodes, edges)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(fr)
+		hub.Publish(b, func() []byte { return keyFrame(store) })
+		return fr
+	}
+	decode := func(msg []byte) Frame {
+		var fr Frame
+		if err := json.Unmarshal(bytes.TrimPrefix(bytes.TrimSpace(msg), []byte("data: ")), &fr); err != nil {
+			t.Fatalf("%q: %v", msg, err)
+		}
+		return fr
+	}
+	up, down := map[string]NodeState{"a": {Up: 1, Want: 1}, "b": {Up: 1, Want: 1}}, map[string]NodeState{"a": {Up: 0, Want: 1}, "b": {Up: 1, Want: 1}}
+	publish(now, up, []Edge{{From: "a", To: "b", OK: 2}})
+
+	slow, unsub := hub.Subscribe()
+	defer unsub()
+	// The client stops reading: its queue fills up and the frame in which the node goes down is not delivered.
+	for i := 1; i <= cap(slow); i++ {
+		publish(now.Add(time.Duration(i)*time.Second), up, nil)
+	}
+	lost := publish(now.Add(40*time.Second), down, nil)
+	if lost.Key || lost.Nodes["a"].Up != 0 {
+		t.Fatalf("the lost frame must be a regular one with the change: %+v", lost)
+	}
+	for len(slow) > 0 {
+		<-slow
+	}
+	next := publish(now.Add(41*time.Second), down, []Edge{{From: "a", To: "b", OK: 1}})
+	if next.Key || len(next.Nodes) != 0 {
+		t.Fatalf("the frame after it carries no node changes: %+v", next)
+	}
+	got := decode(<-slow)
+	if !got.Key || got.T != next.T || got.Nodes["a"].Up != 0 || got.Nodes["b"].Up != 1 || len(got.Seen) != 1 || len(got.Edges) != 1 {
+		t.Fatalf("a client that missed a frame must get a key frame of the same moment: %+v", got)
+	}
+	// Back in step: regular frames again.
+	publish(now.Add(42*time.Second), down, nil)
+	if got := decode(<-slow); got.Key {
+		t.Fatalf("after catching up the client gets regular frames: %+v", got)
+	}
+
+	// A page that connects (or reconnects) is told the state first.
+	srv := httptest.NewServer(routes(newView(cfg, "", false), store, hub, "'self'"))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/stream", nil)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	buf := make([]byte, 4096)
+	var head []byte
+	for !bytes.Contains(head, []byte("\n\ndata: ")) || !bytes.HasSuffix(head, []byte("\n\n")) {
+		n, err := res.Body.Read(buf)
+		if err != nil {
+			t.Fatalf("stream: %v after %q", err, head)
+		}
+		head = append(head, buf[:n]...)
+	}
+	_, data, _ := bytes.Cut(head, []byte("\n\ndata: "))
+	first := decode(data)
+	if !first.Key || first.T != now.Add(42*time.Second).UnixMilli() || first.Nodes["a"].Up != 0 {
+		t.Fatalf("the first message of a stream must be the current state: %+v", first)
+	}
+}

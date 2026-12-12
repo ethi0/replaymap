@@ -15,7 +15,7 @@ Everything is `GET`, without a login. With `-base-path /replaymap` the addresses
 ## Config
 
 ```
-{"title": "shop", "lang": "en", "tick_ms": 1000, "fade": 8, "app": "0.10.2", "chart": "0.10.2",
+{"title": "shop", "lang": "en", "tick_ms": 1000, "fade": 8, "app": "0.10.3", "chart": "0.10.3",
  "grafana_url": "...", "demo": true, "version": "5f0c…",
  "nodes": [{"id": "api", "title": "api", "kind": "service", "tier": 1, "replicas": 3, "group": "shop",
             "tags": ["core"], "note": "...", "needs": ["redis"], "relay": "...", "slow_us": 500000,
@@ -59,7 +59,9 @@ The same object is a line of a history file, an element of `frames` and the `dat
   what lets a page opened in the middle of the history draw the grey lines.
 - `x`, `h`, `v`, `r` and `k` are left out when false or empty.
 
-A stream client that reads too slowly misses frames; the next key frame brings it back in step.
+The first frame of a stream is a key frame with the current state, so a client that connects or reconnects is in
+step at once; it has the time of the newest frame, which the client may already have. A client that reads too
+slowly misses frames; the next frame it gets is then a key frame.
 
 ## Embedding into Grafana
 
