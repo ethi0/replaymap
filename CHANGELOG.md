@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.2 — 2026-12-12
+
+- Fixed: a name with both IPv4 and IPv6 addresses was counted as two replicas per instance (`2/1` in a dual-stack
+  cluster). Such a name is now polled over IPv4.
+- Fixed: a node with an `http` and a `tcp` address on one host showed two replicas. The `tcp` address is now a
+  second check of the same replica: it is alive when both answer.
+- Every reason a probe fails for is logged, not only HTTP errors: a name that does not resolve, a refused
+  connection, an answer that did not fit into the frame.
+
 ## 0.10.1 — 2026-12-12
 
 - Fixed: a series missing from one answer (an exporter that answered in part, a series Prometheus dropped for

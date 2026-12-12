@@ -1,18 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1376,3 +1380,135 @@ func TestFramesWithoutDisk(t *testing.T) {
 		t.Fatalf("history after the disk is back: %d frames", len(frames))
 	}
 }
+
+// What a replica is: one instance, however many addresses and checks it has.
+func TestReplicaCounting(t *testing.T) {
+	if got := oneFamily([]string{"::1", "127.0.0.1", "fd00::2", "10.0.0.2"}); len(got) != 2 || got[0] != "127.0.0.1" || got[1] != "10.0.0.2" {
+		t.Fatalf("a name with both families keeps IPv4: %v", got)
+	}
+	if got := oneFamily([]string{"fd00::1", "fd00::2"}); len(got) != 2 {
+		t.Fatalf("IPv6 only stays as it is: %v", got)
+	}
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "x 1") })
+	web := httptest.NewServer(ok)
+	defer web.Close()
+	_, webPort, _ := net.SplitHostPort(strings.TrimPrefix(web.URL, "http://"))
+	db, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := db.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	_, dbPort, _ := net.SplitHostPort(db.Addr().String())
+
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+nodes:
+  - { id: dual, kind: service, probe: { http: ["app.test:%[1]s/metrics"] } }
+  - { id: both, kind: service, probe: { http: ["app.test:%[1]s/metrics"], tcp: ["APP.test:%[2]s"] } }
+  - { id: two, kind: service, replicas: 2, probe: { http: ["app.test:%[1]s/metrics"], tcp: ["other.test:%[2]s"] } }
+`, webPort, dbPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCollector(cfg)
+	// Every name has an IPv6 and an IPv4 address, as in a dual-stack cluster; nothing listens on the IPv6 one.
+	c.lookup = func(context.Context, string) ([]string, error) { return []string{"::1", "127.0.0.1"}, nil }
+	now := time.Unix(1_800_000_000, 0)
+	tick := func() map[string]NodeState {
+		now = now.Add(time.Second)
+		nodes, _ := c.Tick(context.Background(), now)
+		return nodes
+	}
+	old := stats
+	defer func() { stats = old }()
+	stats = &Stats{started: time.Now(), scrapes: map[string]*[2]int64{}}
+	n := tick()
+	if n["dual"].Up != 1 || n["both"].Up != 1 || n["two"].Up != 2 {
+		t.Fatalf("dual-stack name: one replica; http+tcp on one host: one replica; on two hosts: two. Got %+v", n)
+	}
+	if s := stats.scrapes["dual"]; s[0] != 1 || s[1] != 0 {
+		t.Fatalf("the IPv6 address of a dual-stack name must not be probed: %v", *s)
+	}
+	// The second check of the same host fails: the replica is not alive although its metrics answer.
+	db.Close()
+	for i := 0; i < 3; i++ {
+		n = tick()
+	}
+	if n["dual"].Up != 1 || n["both"].Up != 0 || n["two"].Up != 1 {
+		t.Fatalf("with the tcp port closed: dual 1, both 0, two 1. Got %+v", n)
+	}
+	// Long after: the replica whose second check fails is still known (its series are kept), not forgotten.
+	for i := 0; i < 90; i++ {
+		n = tick()
+	}
+	if len(c.reps["both"]) != 1 || n["both"].Up != 0 {
+		t.Fatalf("a replica that answers over http stays known: %d, %+v", len(c.reps["both"]), n["both"])
+	}
+}
+
+// Every reason a probe fails for gets a line in the log: a name that does not resolve, a refused connection,
+// an answer that did not fit into the frame.
+func TestProbeFailuresAreLogged(t *testing.T) {
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
+	defer log.SetOutput(os.Stderr)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+	closed, _ := net.Listen("tcp4", "127.0.0.1:0")
+	refused := closed.Addr().String()
+	closed.Close()
+	cfg, err := ParseConfig([]byte(fmt.Sprintf(`
+tick: 300ms
+nodes:
+  - { id: noname, kind: service, probe: { http: ["nowhere.test:9090/metrics"] } }
+  - { id: slow, kind: service, probe: { http: ["%s/metrics"] } }
+  - { id: shut, kind: store, probe: { tcp: ["%s"] } }
+`, strings.TrimPrefix(slow.URL, "http://"), refused)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCollector(cfg)
+	c.lookup = func(_ context.Context, host string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	for i := 0; i < 3; i++ { // the same reason is not repeated frame after frame
+		c.Tick(context.Background(), time.Now())
+	}
+	mu.Lock()
+	out := buf.String()
+	mu.Unlock()
+	for _, want := range []string{
+		"noname nowhere.test:9090/metrics: lookup nowhere.test: no such host",
+		"slow " + strings.TrimPrefix(slow.URL, "http://") + ": no answer within the frame",
+		"shut " + refused + ": dial tcp " + refused + ": connect: connection refused",
+	} {
+		if strings.Count(out, want) != 1 {
+			t.Errorf("the log must have exactly one line with %q:\n%s", want, out)
+		}
+	}
+	// Shutting down is not a failure worth a line.
+	buf.Reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	newCollector(cfg).Tick(ctx, time.Now())
+	if strings.Contains(buf.String(), "slow ") || strings.Contains(buf.String(), "shut ") {
+		t.Errorf("a cancelled frame must not log probe failures:\n%s", buf.String())
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

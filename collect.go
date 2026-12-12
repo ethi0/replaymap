@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -81,7 +82,8 @@ type Source interface {
 }
 
 type replica struct {
-	lastOK time.Time
+	lastOK time.Time            // last time it counted as alive
+	seen   time.Time            // last answer of any kind; a replica is forgotten by this
 	series map[string]seriesVal // last values of the series
 	primed bool                 // the first scrape only remembers values
 }
@@ -251,9 +253,52 @@ func (c *Collector) external(n *Node, now time.Time) NodeState {
 type probeResult struct {
 	node    *Node
 	addr    string
+	ip      string
 	scraped bool
 	aux     bool // scrape address: metrics only
+	paired  bool // the node checks this host over both http and tcp
 	samples []sample
+}
+
+// pairs reports whether the node probes host with the other kind of probe as well (http and tcp).
+func (n *Node) pairs(host string, isHTTP bool) bool {
+	other := n.Probe.HTTP
+	if isHTTP {
+		other = n.Probe.TCP
+	}
+	for _, t := range other {
+		if tg, err := parseTarget(t); err == nil && strings.EqualFold(tg.host, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// oneFamily keeps the IPv4 addresses of a name that has both IPv4 and IPv6 ones: in a dual-stack network
+// every instance has an address of each family, and counting both would double the replicas.
+func oneFamily(ips []string) []string {
+	var v4 []string
+	for _, s := range ips {
+		if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+			v4 = append(v4, s)
+		}
+	}
+	if len(v4) == 0 || len(v4) == len(ips) {
+		return ips
+	}
+	return v4
+}
+
+// warnProbe logs why a probe failed. A probe that did not fit into the frame says so: the error itself
+// would only read "context deadline exceeded".
+func (c *Collector) warnProbe(ctx context.Context, key string, err error) {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		c.warn(key, "no answer within the frame: a probe has to fit into one tick — raise tick, or read the node from Prometheus (probe.prom)")
+	case ctx.Err() != nil: // shutting down
+	default:
+		c.warn(key, err.Error())
+	}
 }
 
 // buckets is the per-frame increase of one histogram: upper bound → cumulative count.
@@ -279,22 +324,26 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 			if net.ParseIP(host) == nil {
 				if ips, err = c.lookup(ctx, host); err != nil {
 					stats.scrape(n.ID, false)
-					return // name does not resolve: no instances
+					c.warnProbe(ctx, n.ID+" "+target, err) // name does not resolve: no instances
+					return
 				}
+				ips = oneFamily(ips)
 			}
+			// A tcp address on the host of one of the node's http addresses is a second check of the same
+			// replicas, not more replicas: such a replica is alive when both answer.
+			paired := !aux && n.pairs(host, isHTTP)
 			var inner sync.WaitGroup
 			for _, ip := range ips {
 				inner.Add(1)
 				go func(addr string) {
 					defer inner.Done()
-					r := probeResult{node: n, addr: addr, scraped: isHTTP, aux: aux}
+					r := probeResult{node: n, addr: addr, scraped: isHTTP, aux: aux, paired: paired}
+					r.ip, _, _ = net.SplitHostPort(addr)
 					if isHTTP {
 						body, err := c.get(ctx, n, tg, addr)
 						stats.scrape(n.ID, err == nil)
 						if err != nil {
-							if ctx.Err() == nil { // a timeout of the frame is not worth a line
-								c.warn(n.ID+" "+addr, err.Error())
-							}
+							c.warnProbe(ctx, n.ID+" "+addr, err)
 							return
 						}
 						r.samples = parseSamples(body, c.want)
@@ -302,6 +351,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 						conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 						stats.scrape(n.ID, err == nil)
 						if err != nil {
+							c.warnProbe(ctx, n.ID+" "+addr, err)
 							return
 						}
 						conn.Close()
@@ -388,17 +438,17 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 			st.Unknown = true // Prometheus does not answer: the state is not known, which is not "offline"
 		}
 		for addr, rep := range c.reps[n.ID] {
-			switch age := now.Sub(rep.lastOK); {
+			switch age, gone := now.Sub(rep.lastOK), now.Sub(rep.seen) > forgetAfter; {
 			case n.promLive():
 				// Alive = reported up by the last poll that succeeded.
 				if !st.Unknown && !rep.lastOK.Before(c.promOK) {
 					st.Up++
-				} else if age > forgetAfter {
+				} else if gone {
 					delete(c.reps[n.ID], addr)
 				}
 			case age <= hold(n):
 				st.Up++
-			case age > forgetAfter:
+			case gone:
 				delete(c.reps[n.ID], addr) // an old IP address will not come back
 			}
 		}
@@ -409,14 +459,14 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 			st.Role = ro.text
 		}
 		for addr, rep := range c.aux[n.ID] {
-			if now.Sub(rep.lastOK) > forgetAfter {
+			if now.Sub(rep.seen) > forgetAfter {
 				delete(c.aux[n.ID], addr)
 			}
 		}
 		nodes[n.ID] = st
 	}
 	for addr, rep := range c.aux[""] {
-		if now.Sub(rep.lastOK) > forgetAfter {
+		if now.Sub(rep.seen) > forgetAfter {
 			delete(c.aux[""], addr)
 		}
 	}
@@ -443,7 +493,17 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (map[string]NodeSta
 // ingest takes the answers of one round of probes: marks replicas alive and turns the increase of their
 // counters into calls.
 func (c *Collector) ingest(ok []probeResult, now time.Time, acc map[[2]string]*Edge, hist map[[2]string]buckets, seenGauge map[string]float64, seenRole map[string]string) {
+	// The tcp half of a paired check comes first: the http half needs to know about it.
+	tcpOK := map[[2]string]bool{}
 	for _, r := range ok {
+		if r.paired && !r.scraped {
+			tcpOK[[2]string{r.node.ID, r.ip}] = true
+		}
+	}
+	for _, r := range ok {
+		if r.paired && !r.scraped {
+			continue
+		}
 		byNode := c.reps
 		if r.aux {
 			byNode = c.aux
@@ -458,9 +518,12 @@ func (c *Collector) ingest(ok []probeResult, now time.Time, acc map[[2]string]*E
 			rep = &replica{}
 			reps[r.addr] = rep
 		}
-		rep.lastOK = now
-		if !r.aux {
-			c.alive[r.node.ID] = true
+		rep.seen = now
+		if !r.paired || tcpOK[[2]string{r.node.ID, r.ip}] {
+			rep.lastOK = now
+			if !r.aux {
+				c.alive[r.node.ID] = true
+			}
 		}
 		if !r.scraped {
 			continue

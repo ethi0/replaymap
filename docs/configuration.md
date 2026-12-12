@@ -62,6 +62,17 @@ still shown by the edges.
 **Replicas.** A name in `probe` is resolved to all of its IPs; every IP is one replica and is polled separately.
 Several addresses in one list add up.
 
+- A name that has both IPv4 and IPv6 addresses (a dual-stack cluster gives every pod one of each) is polled over
+  IPv4 only, so an instance is not counted twice.
+- A `tcp` address on the same host name as one of the node's `http` addresses is a second check of the same
+  replicas, not more replicas: `http: ["app:8080/metrics"], tcp: ["app:5432"]` is one replica per IP of `app`,
+  alive when both answer. On different host names the two lists add up as before.
+
+**When a probe fails**, the reason is in the log of replaymap, once per address and then again every five minutes
+or when it changes: the name does not resolve, the connection is refused, the answer is an error status, or there
+was no answer within the frame. A probe has to fit into one `tick`; for an exporter that takes longer, raise
+`tick` or read the node from Prometheus.
+
 **Exporters.** replaymap never logs in to a database. What a store knows about itself (replication lag, queries passed
 on by a pooler) is read from the exporter standing next to it: put the exporter into `probe.scrape`. Its series are
 available to `calls` and `gauges` rules as if they came from the node, but the exporter is not a replica: the node

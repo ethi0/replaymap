@@ -23,7 +23,8 @@ exposes counters from which calls can be derived. This page describes both.
 
 Replica discovery is DNS only. A docker compose service name resolves to the IPs of all its containers. In
 Kubernetes use a **headless** Service (`clusterIP: None`): it resolves to pod IPs; a regular ClusterIP Service
-resolves to one virtual IP and the node will always show `1/1`. A list of addresses in one probe adds up, which
+resolves to one virtual IP and the node will always show `1/1`. In a dual-stack cluster the name gives two
+addresses per pod; replaymap uses the IPv4 ones. A list of addresses in one probe adds up, which
 suits fixed hosts: `tcp: ["db-1:5432", "db-2:5432"]` with `replicas: 2`.
 
 For a store, the TCP probe says only "the port accepts connections". It does not log in and needs no account.
